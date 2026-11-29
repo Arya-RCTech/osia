@@ -1,58 +1,83 @@
 import 'package:flutter/material.dart';
 import 'package:google_fonts/google_fonts.dart';
 
-/// Osia color palette — dark charcoal + orange-amber accents.
+/// Osia palette — deep slate-navy (from the logo backdrop), brushed-steel neutrals,
+/// and a restrained amber highlight (the logo's circuit glow).
 class OsiaColors {
   OsiaColors._();
 
   // Backgrounds
-  static const Color background = Color(0xFF0D1117);
-  static const Color surface = Color(0xFF161B22);
-  static const Color surfaceVariant = Color(0xFF1C2128);
-  static const Color topBar = Color(0xFF12171E);
+  static const background = Color(0xFF13161D);
+  static const surface = Color(0xFF1A1E27);
+  static const surfaceVariant = Color(0xFF232834);
+  static const topBar = Color(0xFF171A22);
+  static const codeBg = Color(0xFF0F1218);
 
-  // Accents
-  static const Color accent = Color(0xFFE65100);
-  static const Color accentLight = Color(0xFFFF8F00);
-  static const Color accentGlow = Color(0x33E65100); // 20% opacity orange
+  // Accents (amber circuit glow)
+  static const accent = Color(0xFFF0A63A);
+  static const accentLight = Color(0xFFFFC46B);
+  static const accentGlow = Color(0x33F0A63A);
 
   // Bubbles
-  static const Color userBubble = Color(0xCCBF360C); // ~80% Orange-900
-  static const Color aiBubbleBg = Color(0x0DFFFFFF); // ~5% white
-  static const Color aiBubbleBorder = Color(0x1AFFFFFF); // ~10% white
+  static const userBubble = Color(0xFF232A38);
+  static const aiBubbleBg = Color(0x00000000);
+  static const aiBubbleBorder = Color(0xFF2A303C);
 
   // System
-  static const Color systemBorder = Color(0x1AE65100);
-  static const Color systemBg = Color(0x08FFFFFF);
+  static const systemBorder = Color(0xFF2A303C);
+  static const systemBg = Color(0xFF1A1E27);
 
-  // Text
-  static const Color textPrimary = Color(0xFFE6EDF3);
-  static const Color textSecondary = Color(0xB3E6EDF3); // 70%
-  static const Color textMuted = Color(0x80E6EDF3); // 50%
-  static const Color textDim = Color(0x66E6EDF3); // 40%
+  // Text (steel whites, high contrast but not harsh)
+  static const textPrimary = Color(0xFFE9ECF2);
+  static const textSecondary = Color(0xFFB6BDCA);
+  static const textMuted = Color(0xFF8991A1);
+  static const textDim = Color(0xFF5F6777);
 
   // Status
-  static const Color statusReady = Color(0xFF66BB6A);
-  static const Color statusThinking = Color(0xFFFFCA28);
-  static const Color statusError = Color(0xFFEF5350);
+  static const statusReady = Color(0xFF5CCB9B);
+  static const statusThinking = Color(0xFFF0A63A);
+  static const statusError = Color(0xFFEF7B7B);
+  static const success = Color(0xFF3FB984);
+  static const warn = Color(0xFFF0A63A);
 
-  // Dividers
-  static const Color divider = Color(0x1AFFFFFF);
+  static const divider = Color(0xFF2A303C);
 
   // Sidebar
-  static const Color sidebarBg = Color(0xFF0A0E14);
-  static const Color sidebarHover = Color(0x1AFFFFFF);
-  static const Color sidebarActive = Color(0x1AE65100);
+  static const sidebarBg = Color(0xFF0F1218);
+  static const sidebarHover = Color(0xFF181C25);
+  static const sidebarActive = Color(0x26F0A63A);
 }
 
-/// Build the Osia dark theme.
+/// Global UI zoom (Ctrl+scroll). Applied as a text scaler, so text re-renders as vectors (no pixelation).
+class OsiaZoom {
+  OsiaZoom._();
+  static const min = 0.9, max = 1.3, step = 0.05; // hard limits so the UI can't break
+  static final scale = ValueNotifier<double>(1.0);
+  static void nudge(double d) => scale.value = (scale.value + d).clamp(min, max);
+  static void reset() => scale.value = 1.0;
+}
+
+/// Font helpers: Newsreader serif for AI prose (Claude-like), DM Sans for UI, JetBrains Mono Medium for code.
+class OsiaText {
+  OsiaText._();
+  static TextStyle serif({double size = 17.5, FontWeight? weight, Color? color, FontStyle? style, double height = 1.62}) =>
+      GoogleFonts.newsreader(fontSize: size, fontWeight: weight, color: color ?? OsiaColors.textPrimary, fontStyle: style, height: height);
+  static TextStyle mono({double size = 13.5, Color? color, Color? bg}) =>
+      GoogleFonts.jetBrainsMono(fontSize: size, fontWeight: FontWeight.w500, color: color ?? OsiaColors.textPrimary, backgroundColor: bg, height: 1.5);
+}
+
+/// Osia dark theme.
 ThemeData buildOsiaTheme() {
   final base = ThemeData.dark(useMaterial3: true);
-
-  final textTheme = GoogleFonts.interTextTheme(base.textTheme).apply(
+  final textTheme = GoogleFonts.dmSansTextTheme(base.textTheme).apply(
     bodyColor: OsiaColors.textPrimary,
     displayColor: OsiaColors.textPrimary,
   );
+
+  OutlineInputBorder border(Color c, double r) => OutlineInputBorder(
+        borderRadius: BorderRadius.circular(r),
+        borderSide: BorderSide(color: c),
+      );
 
   return base.copyWith(
     scaffoldBackgroundColor: OsiaColors.background,
@@ -61,51 +86,21 @@ ThemeData buildOsiaTheme() {
       primary: OsiaColors.accent,
       secondary: OsiaColors.accentLight,
       onSurface: OsiaColors.textPrimary,
-      onPrimary: Colors.white,
+      onPrimary: Color(0xFF1A1305),
       error: OsiaColors.statusError,
     ),
     textTheme: textTheme,
     iconTheme: const IconThemeData(color: OsiaColors.textSecondary),
     dividerColor: OsiaColors.divider,
-    dropdownMenuTheme: DropdownMenuThemeData(
-      inputDecorationTheme: InputDecorationTheme(
-        filled: true,
-        fillColor: OsiaColors.surfaceVariant,
-        border: OutlineInputBorder(
-          borderRadius: BorderRadius.circular(8),
-          borderSide: const BorderSide(color: OsiaColors.divider),
-        ),
-        enabledBorder: OutlineInputBorder(
-          borderRadius: BorderRadius.circular(8),
-          borderSide: const BorderSide(color: OsiaColors.divider),
-        ),
-        focusedBorder: OutlineInputBorder(
-          borderRadius: BorderRadius.circular(8),
-          borderSide: BorderSide(
-            color: OsiaColors.accent.withValues(alpha: 0.6),
-          ),
-        ),
-        contentPadding: const EdgeInsets.symmetric(
-          horizontal: 12,
-          vertical: 8,
-        ),
-        isDense: true,
-      ),
+    snackBarTheme: const SnackBarThemeData(
+      backgroundColor: OsiaColors.surfaceVariant,
+      contentTextStyle: TextStyle(color: OsiaColors.textPrimary),
     ),
     inputDecorationTheme: InputDecorationTheme(
       filled: false,
-      border: OutlineInputBorder(
-        borderRadius: BorderRadius.circular(12),
-        borderSide: const BorderSide(color: OsiaColors.divider),
-      ),
-      enabledBorder: OutlineInputBorder(
-        borderRadius: BorderRadius.circular(12),
-        borderSide: const BorderSide(color: OsiaColors.divider),
-      ),
-      focusedBorder: OutlineInputBorder(
-        borderRadius: BorderRadius.circular(12),
-        borderSide: const BorderSide(color: OsiaColors.accent),
-      ),
+      border: border(OsiaColors.divider, 12),
+      enabledBorder: border(OsiaColors.divider, 12),
+      focusedBorder: border(OsiaColors.accent, 12),
       hintStyle: const TextStyle(color: OsiaColors.textDim),
     ),
   );

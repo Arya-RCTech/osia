@@ -57,7 +57,7 @@ def tmp_memory(tmp_path):
     from memory_engine import MemoryEngine
 
     db_dir = str(tmp_path / "test_vector_db")
-    mem = MemoryEngine(db_path=db_dir, collection_name="test_collection")
+    mem = MemoryEngine(db_path=db_dir)
     yield mem
 
 
@@ -78,9 +78,10 @@ def tmp_state(tmp_db, tmp_memory):
     state.db = tmp_db
     state.memory = tmp_memory
     
-    # Mock save_to_vector_db on tmp_state so background daemon threads
-    # don't trigger HuggingFace downloads during unit/concurrency tests
-    state.memory.save_to_vector_db = lambda user, ai, note, ts, tid: None
+    # Mock save_to_vector_db and retrieve_packed_context on tmp_state so unit/concurrency tests
+    # don't trigger external embedding or KoboldCpp boot attempts
+    state.memory.save_to_vector_db = lambda user, ai, note, ts, tid, domain=None: None
+    state.memory.retrieve_packed_context = lambda query, conn=None, budget=None, domains=None, query_domain=None, **kwargs: ("", 0)
 
     state.active_session = tmp_db.load_history(limit=50)
     state.rolling_summary = "Session just started."

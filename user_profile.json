@@ -6,5 +6,5 @@
     "key_facts": [
         "OSIA is a next generation AI Agent with tools integrated with Linux OS"
     ],
-    "User_location": "//your location(required for get_time tool"
+    "User_location": "Your City, Country"
 }

@@ -34,19 +34,20 @@ class TestMemoryEngineBasics:
     """Baseline: verify that MemoryEngine boots and can embed text."""
 
     def test_chromadb_collection_created(self, tmp_memory):
-        """Memory engine must initialize a ChromaDB collection."""
-        assert tmp_memory.memory_collection is not None, \
-            "ChromaDB collection is None"
-        print(f"  ✓ ChromaDB collection created")
+        """Memory engine must initialize the single unified ChromaDB collection."""
+        assert tmp_memory.chroma_client is not None, "ChromaDB client is None"
+        assert tmp_memory.collection is not None, "ChromaDB collection is None"
+        assert tmp_memory.collection.name == "conversation_memory"
+        print(f"  ✓ Unified ChromaDB collection created ({tmp_memory.collection.name})")
 
     def test_embed_batch_returns_vectors(self, tmp_memory):
-        """_embed_batch must return 384-dim numpy vectors."""
+        """_embed_batch must return 1024-dim numpy vectors."""
         r = timed_call(tmp_memory._embed_batch, ["Hello world"])
         vectors = r.value
         assert len(vectors) == 1
         assert hasattr(vectors[0], "shape")
-        assert vectors[0].shape == (768,), f"Expected (768,), got {vectors[0].shape}"
-        print(f"  ✓ _embed_batch returns 768-dim vector  ({r.elapsed_ms:.2f}ms)")
+        assert vectors[0].shape == (1024,), f"Expected (1024,), got {vectors[0].shape}"
+        print(f"  ✓ _embed_batch returns 1024-dim vector  ({r.elapsed_ms:.2f}ms)")
 
     def test_embed_batch_deterministic(self, tmp_memory):
         """Same text must produce the same embedding (deterministic ONNX)."""
@@ -71,7 +72,7 @@ class TestMemoryEngineBasics:
         # Should not crash or take unreasonably long
         r = timed_call(tmp_memory._embed_batch, [long_text])
         assert len(r.value) == 1
-        assert r.value[0].shape == (768,)
+        assert r.value[0].shape == (1024,)
         print(f"  ✓ Long text truncated safely  ({r.elapsed_ms:.2f}ms)")
 
 
@@ -123,7 +124,7 @@ class TestONNXConcurrency:
         assert not errors, f"Errors during concurrent embedding: {errors}"
         for i, r in enumerate(results):
             assert r is not None, f"Thread {i} produced no result"
-            assert r.shape == (768,), f"Thread {i} produced wrong shape: {r.shape}"
+            assert r.shape == (1024,), f"Thread {i} produced wrong shape: {r.shape}"
 
         print(f"  ✓ {len(texts)} concurrent _embed_batch calls, no crash  ({elapsed:.2f}ms)")
 
@@ -160,7 +161,7 @@ class TestONNXConcurrency:
         assert not errors, f"Errors during concurrent save: {errors}"
 
         # Verify all entries were stored
-        count = tmp_memory.memory_collection.count()
+        count = tmp_memory.collection.count()
         assert count == n_threads, f"Expected {n_threads} entries, got {count}"
         print(f"  ✓ {n_threads} concurrent save_to_vector_db, all stored  ({elapsed:.2f}ms)")
 
@@ -407,3 +408,246 @@ class TestDeltaSummaryContract:
         )
         assert result == "Previous summary survives."
         print(f"  ✓ Delta summary fallback on error")
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Unit + Integration: Sanitization, Empty AI Guard & Bounded RFM + Domain Boost
+# ─────────────────────────────────────────────────────────────────────────────
+
+class TestSanitizationAndBoundedRFM:
+    """Verify Part 1-3 behavior: clean_pair_for_storage, Empty AI Guard, and RFM scoring."""
+
+    def test_clean_pair_for_storage_strips_meta_tags(self):
+        """<scratchpad>, <think>, and [Internal Note]: must be stripped cleanly."""
+        from memory_engine import clean_pair_for_storage
+
+        raw_user = "  How does MMR work?  "
+        raw_ai = (
+            "<scratchpad>User is asking about MMR.\nCheck formula.</scratchpad>\n"
+            "<think>Internal reasoning here.</think>\n"
+            "MMR balances relevance and diversity."
+            "\n\n[Internal Note]: Remember user likes concise answers."
+        )
+        cu, ca = clean_pair_for_storage(raw_user, raw_ai)
+        assert cu == "How does MMR work?"
+        assert ca == "MMR balances relevance and diversity."
+
+    def test_empty_ai_guard_skips_indexing(self, tmp_memory):
+        """If AI text is empty after stripping scratchpad/note blocks, do not index."""
+        before = tmp_memory.collection.count()
+        vid = tmp_memory.save_to_vector_db(
+            "Hello there",
+            "<scratchpad>aborted before answer</scratchpad>\n[Internal Note]: timed out",
+            internal_note="extra note",
+            timestamp=time.time(),
+            thread_id="empty_guard_thread",
+            domain="general",
+        )
+        assert vid is None
+        assert tmp_memory.collection.count() == before
+
+    def test_bounded_rfm_asymptotic_floor_and_domain_boost(self, tmp_memory, tmp_db):
+        """
+        Verify:
+        1) A 180-day-old high-similarity match (~0.80 -> ~0.656) beats a mediocre recent match (~0.45)
+        2) Soft domain boost (+0.05) favors matching non-general domain entries
+        3) Step 5 single-collection reference_count increment works
+        """
+        now = time.time()
+        days_180_ago = now - (180 * 86400.0)
+
+        emb_dim = len(tmp_memory._embed_batch(["probe"], is_query=False)[0])
+        # Orthogonal unit vectors cleanly control cosine similarity
+        query_vec = np.zeros(emb_dim, dtype=np.float32)
+        query_vec[0] = 1.0
+
+        # Old exact-ish tech memory (cos sim = 0.80 -> R(180) ≈ 0.8204 -> rfm ≈ 0.656 + 0.05 = 0.706)
+        old_high_vec = np.zeros(emb_dim, dtype=np.float32)
+        old_high_vec[0] = 0.80
+        old_high_vec[1] = 0.60
+
+        # Recent mediocre general memory (cos sim = 0.45 -> R(0) = 1.0 -> rfm = 0.45)
+        new_low_vec = np.zeros(emb_dim, dtype=np.float32)
+        new_low_vec[0] = 0.45
+        new_low_vec[2] = float(np.sqrt(1.0 - 0.45 ** 2))
+
+        tmp_memory.collection.upsert(
+            ids=["old_high_tech", "new_low_general"],
+            documents=[
+                "User: Explain OSIA MMR reranking\nAI: Uses bounded RFM score.",
+                "User: Random recent chat\nAI: Weather is nice today.",
+            ],
+            embeddings=[old_high_vec.tolist(), new_low_vec.tolist()],
+            metadatas=[
+                {
+                    "type": "conversation_pair",
+                    "thread_id": "t_old",
+                    "epoch_timestamp": days_180_ago,
+                    "reference_count": 0,
+                    "domain": "tech",
+                },
+                {
+                    "type": "conversation_pair",
+                    "thread_id": "t_new",
+                    "epoch_timestamp": now,
+                    "reference_count": 0,
+                    "domain": "general",
+                },
+            ],
+        )
+
+        # Monkeypatch _embed_batch for deterministic query vector & non-general query domain
+        orig_embed_batch = tmp_memory._embed_batch
+        try:
+            tmp_memory._embed_batch = (
+                lambda texts, batch_size=128, is_query=False: [query_vec for _ in texts]
+            )
+            packed, tok_count = tmp_memory.retrieve_packed_context(
+                "Explain OSIA MMR reranking",
+                tmp_db.conn,
+                token_budget=1500,
+                query_domain="tech",
+            )
+        finally:
+            tmp_memory._embed_batch = orig_embed_batch
+
+        assert tok_count > 0
+        # old_high_tech must rank first (appear before new_low_general if both appear)
+        pos_old = packed.find("Explain OSIA MMR reranking")
+        assert pos_old != -1, "180-day-old high-similarity memory must be retrieved"
+        pos_new = packed.find("Random recent chat")
+        if pos_new != -1:
+            assert pos_old < pos_new, "180-day-old 0.80 match must rank above today's 0.45 match"
+
+        # Step 5 should have incremented reference_count in the single collection
+        updated = tmp_memory.collection.get(ids=["old_high_tech"], include=["metadatas"])
+        assert updated["metadatas"][0]["reference_count"] >= 1
+
+    def test_mmr_uses_rfm_score_directly(self, tmp_memory):
+        """_mmr_rerank must use c['rfm_score'] as its relevance score."""
+        emb = np.array([1.0, 0.0, 0.0], dtype=np.float32)
+        c1 = {"doc": "doc A", "score": 0.90, "rfm_score": 0.40, "embedding": np.array([1.0, 0.0, 0.0])}
+        c2 = {"doc": "doc B", "score": 0.50, "rfm_score": 0.95, "embedding": np.array([0.0, 1.0, 0.0])}
+        selected = tmp_memory._mmr_rerank(emb, [c1, c2], top_k=1, lambda_param=0.75)
+        assert selected[0]["doc"] == "doc B"
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Unit: Time-Windowing, Acronym Keyword Search, and Oversized Candidate Slicing
+# ─────────────────────────────────────────────────────────────────────────────
+
+class TestMemoryWindowAndOversizedSlicing:
+    """Verifies temporal parsing, acronym keywords, paired SQLite search, and budget slicing."""
+
+    def test_parse_time_window_and_keywords(self):
+        """parse_time_window and _extract_search_keywords must handle acronyms & dates."""
+        from memory_engine import parse_time_window, _extract_search_keywords
+        import datetime
+
+        now = 1794758000.0
+
+        # 1. Explicit hours_ago
+        s, e = parse_time_window(hours_ago=3, now=now)
+        assert s == now - (3 * 3600.0)
+        assert e == now
+
+        # 2. Query relative extraction
+        s2, e2 = parse_time_window(query="what formula was sent 2 hrs ago?", now=now)
+        assert s2 is not None and s2 < now
+        assert s2 == now - (4 * 3600.0)
+        assert e2 == now
+
+        # 3. Today & yesterday
+        s3, e3 = parse_time_window(start_date="today", now=now)
+        assert s3 is not None and e3 == now
+
+        s4, e4 = parse_time_window(start_date="yesterday", now=now)
+        assert s4 is not None and e4 is not None and s4 < e4
+
+        # 4. Acronym keywords preservation (2-4 char terms like MMR, RFM, RAG, API)
+        kws = _extract_search_keywords("what's the new formula i am using in this project as MMR RFM sent 2 hrs ago")
+        assert "MMR" in kws
+        assert "RFM" in kws
+        assert "formula" in kws
+        assert "project" in kws
+        assert "the" not in kws
+        assert "this" not in kws
+
+        kws2 = _extract_search_keywords("Explain API SQL RAG and math")
+        assert "API" in kws2
+        assert "SQL" in kws2
+        assert "RAG" in kws2
+        assert "math" in kws2
+
+    def test_oversized_candidate_sliced_under_budget(self, tmp_memory, tmp_db):
+        """Oversized (>900 token) candidate must be sliced at remaining_budget, not dropped."""
+        prompt = "Explain quantum computing architecture in deep technical detail. " * 90
+        long_ai = "Quantum architecture uses superpositions of state vectors."
+        ts = time.time()
+        tmp_memory.save_to_vector_db(prompt, long_ai, "system note", ts, thread_id=1, domain="tech")
+
+        # token_budget=800: candidate >900 tokens must be sliced with truncation suffix
+        packed_800, tokens_800 = tmp_memory.retrieve_packed_context(prompt, tmp_db.conn, token_budget=800)
+        assert len(packed_800) > 0, "Oversized candidate must not be silently dropped when budget=800"
+        assert tokens_800 <= 800, f"Expected <= 800 tokens, got {tokens_800}"
+        assert "[... memory truncated ...]" in packed_800
+        assert " | Past" in packed_800
+
+        # token_budget=1600: candidate fits in 1600 tokens without truncation
+        packed_1600, tokens_1600 = tmp_memory.retrieve_packed_context(prompt, tmp_db.conn, token_budget=1600)
+        assert len(packed_1600) > 0
+        assert tokens_1600 > 800, f"Expected > 800 tokens, got {tokens_1600}"
+        assert tokens_1600 <= 1600
+        assert "[... memory truncated ...]" not in packed_1600
+
+    def test_acronym_and_sqlite_date_range_paired_retrieval(self, tmp_memory, tmp_db):
+        """Acronym search (MMR, RFM) must query chat_history and reconstruct paired turns."""
+        import datetime
+        now = time.time()
+        iso_2h = datetime.datetime.fromtimestamp(now - 7200, datetime.timezone.utc).isoformat()
+        iso_old = datetime.datetime.fromtimestamp(now - 86400 * 2, datetime.timezone.utc).isoformat()
+
+        c = tmp_db.conn.cursor()
+        # Pair 1: 2 hours ago containing MMR, RFM, and formula
+        c.execute(
+            "INSERT INTO chat_history (thread_id, role, iso_timestamp, content) VALUES (1, 'user', ?, ?)",
+            (iso_2h, "Here is the MMR and RFM math: R(t) = 0.82 + 0.18 * exp(-t/30)")
+        )
+        c.execute(
+            "INSERT INTO chat_history (thread_id, role, iso_timestamp, content) VALUES (1, 'assistant', ?, ?)",
+            (iso_2h, "Understood, Score_RFM balances recency and frequency.")
+        )
+        # Pair 2: 2 days ago
+        c.execute(
+            "INSERT INTO chat_history (thread_id, role, iso_timestamp, content) VALUES (1, 'user', ?, ?)",
+            (iso_old, "Old discussion about algorithms")
+        )
+        c.execute(
+            "INSERT INTO chat_history (thread_id, role, iso_timestamp, content) VALUES (1, 'assistant', ?, ?)",
+            (iso_old, "Old response from two days ago")
+        )
+        tmp_db.conn.commit()
+
+        # Query with explicit hours_ago=4
+        packed, tokens = tmp_memory.retrieve_packed_context(
+            "what is the MMR RFM formula?",
+            tmp_db.conn,
+            hours_ago=4,
+            token_budget=1600,
+        )
+        assert len(packed) > 0, "Expected paired turn retrieval from SQLite"
+        assert "0.82" in packed
+        assert "Score_RFM" in packed
+        assert "User:" in packed and "AI:" in packed
+
+        # Query with relative phrase in query
+        packed_rel, tokens_rel = tmp_memory.retrieve_packed_context(
+            "what MMR RFM did we discuss 2 hours ago?",
+            tmp_db.conn,
+            token_budget=1600,
+        )
+        assert len(packed_rel) > 0
+        assert "0.82" in packed_rel
+        assert "Score_RFM" in packed_rel
+
+

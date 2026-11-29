@@ -109,6 +109,7 @@ class _OsiaAppState extends State<OsiaApp> {
             [apiPath],
             workingDirectory: projectRoot,
             mode: ProcessStartMode.normal,
+            environment: {'PYTHONUNBUFFERED': '1'},
           );
           debugPrint('Backend process started (PID: ${_backendProcess?.pid})');
           
@@ -145,7 +146,7 @@ class _OsiaAppState extends State<OsiaApp> {
     // 2. Terminate the spawned child process if any
     if (_backendProcess != null) {
       _backendProcess!.kill(ProcessSignal.sigterm);
-      await Future.delayed(const Duration(milliseconds: 200));
+      await Future.delayed(const Duration(seconds: 2));
       _backendProcess!.kill(ProcessSignal.sigkill);
       _backendProcess = null;
     }
@@ -167,6 +168,13 @@ class _OsiaAppState extends State<OsiaApp> {
         title: 'Osia',
         debugShowCheckedModeBanner: false,
         theme: buildOsiaTheme(),
+        builder: (context, child) => ValueListenableBuilder<double>(
+          valueListenable: OsiaZoom.scale,
+          builder: (_, z, _) => MediaQuery(
+            data: MediaQuery.of(context).copyWith(textScaler: TextScaler.linear(z)),
+            child: child!,
+          ),
+        ),
         home: const ChatScreen(),
       ),
     );

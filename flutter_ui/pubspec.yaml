@@ -42,7 +42,10 @@ dependencies:
   provider: ^6.1.0         # Lightweight state management
   markdown: ^7.3.1
   flutter_math_fork: ^0.7.4
-
+  desktop_drop: ^0.4.4
+  file_picker: ^8.1.2
+  crop_image: ^1.0.17
+  path_provider: ^2.1.6
 dev_dependencies:
   flutter_test:
     sdk: flutter
@@ -64,6 +67,10 @@ flutter:
   # included with your application, so that you can use the icons in
   # the material Icons class.
   uses-material-design: true
+
+  assets:
+    - assets/osia_logo.png
+    - assets/osia_icon.png
 
   # To add assets to your application, add an assets section, like this:
   # assets:

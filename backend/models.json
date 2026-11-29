@@ -1,7 +1,20 @@
 {
     "defaults": {
-        "chat_model": "OnDuty",
+        "chat_model": "gemma-4-12b-qat",
         "cheap_model": "gemini-3.5-flash-lite"
+    },
+    "model_groups": {
+        "gemma_cloud": [
+            "gemma-4-31b-it",
+            "gemma-4-26b-a4b-it"
+        ],
+        "gemini_flash": [
+            "gemini-3.8-flash"
+        ],
+        "summariser": [
+            "gemini-3.5-flash-lite",
+            "openai/gpt-oss-120b"
+        ]
     },
     "providers": {
         "groq": {
@@ -9,6 +22,9 @@
         },
         "google": {
             "api_key_env": "GEMINI_API_KEY"
+        },
+        "nvidia": {
+            "api_key_env": "NVIDIA_API_KEY"
         },
         "koboldcpp": {
             "api_key_env": null
@@ -19,19 +35,31 @@
             "provider": "groq",
             "display_name": "GPT-OSS 120B",
             "max_context_tokens": 6000,
-            "rag_budget_tokens": 1500,
-            "max_output_tokens": 1024,
+            "rag_budget_tokens": 4000,
+            "max_output_tokens": 600,
+            "attachment_max_tokens": 1500,
             "rpm_limit": 30,
-            "supports_thinking": true
+            "supports_thinking": false,
+            "multimodal": false,
+            "routable": false,
+            "rpd_limit": 1000,
+            "tpm_limit": 8192,
+            "tpd_limit": 200000
         },
-        "qwen/qwen3.6-27b": {
+        "qwen/qwen3.8-27b": {
             "provider": "groq",
-            "display_name": "Qwen 3.6 Coder",
-            "max_context_tokens": 6000,
+            "display_name": "Qwen 3.8 Coder",
+            "max_context_tokens": 7000,
             "rag_budget_tokens": 1500,
             "max_output_tokens": 2048,
+            "attachment_max_tokens": 2000,
             "rpm_limit": 30,
-            "supports_thinking": true
+            "supports_thinking": true,
+            "multimodal": false,
+            "routable": true,
+            "rpd_limit": 1000,
+            "tpm_limit": 8192,
+            "tpd_limit": 200000
         },
         "gemma-4-31b-it": {
             "provider": "google",
@@ -39,44 +67,44 @@
             "max_context_tokens": 12000,
             "rag_budget_tokens": 4000,
             "max_output_tokens": 4500,
+            "attachment_max_tokens": 4000,
             "rpm_limit": 30,
-            "supports_thinking": true
+            "supports_thinking": false,
+            "multimodal": true,
+            "routable": true,
+            "rpd_limit": 14400,
+            "tpm_limit": 16384,
+            "tpd_limit": 5000000
         },
         "gemma-4-26b-a4b-it": {
             "provider": "google",
             "display_name": "Gemma 4 26B",
             "max_context_tokens": 12000,
             "rag_budget_tokens": 4000,
-            "max_output_tokens": 5400,
+            "max_output_tokens": 4500,
+            "attachment_max_tokens": 4000,
             "rpm_limit": 30,
-            "supports_thinking": true
+            "supports_thinking": true,
+            "multimodal": true,
+            "routable": true,
+            "rpd_limit": 14400,
+            "tpm_limit": 16384,
+            "tpd_limit": 5000000
         },
-        "gemini-3.7-flash": {
+        "gemini-3.8-flash": {
             "provider": "google",
-            "display_name": "Gemini 3.7 Flash",
+            "display_name": "Gemini 3.8 Flash",
             "max_context_tokens": 128000,
             "rag_budget_tokens": 10000,
             "max_output_tokens": 8192,
+            "attachment_max_tokens": 16000,
             "rpm_limit": 5,
-            "supports_thinking": false
-        },
-        "gemini-3.6-flash": {
-            "provider": "google",
-            "display_name": "Gemini 3.6 Flash",
-            "max_context_tokens": 128000,
-            "rag_budget_tokens": 10000,
-            "max_output_tokens": 8100,
-            "rpm_limit": 5,
-            "supports_thinking": false
-        },
-        "gemini-3.5-flash": {
-            "provider": "google",
-            "display_name": "Gemini 3.5 Flash",
-            "max_context_tokens": 128000,
-            "rag_budget_tokens": 10000,
-            "max_output_tokens": 8100,
-            "rpm_limit": 5,
-            "supports_thinking": false
+            "supports_thinking": true,
+            "multimodal": true,
+            "routable": true,
+            "rpd_limit": 20,
+            "tpm_limit": 250000,
+            "tpd_limit": 5000000
         },
         "gemini-3.5-flash-lite": {
             "provider": "google",
@@ -84,32 +112,129 @@
             "max_context_tokens": 128000,
             "rag_budget_tokens": 10000,
             "max_output_tokens": 8192,
+            "attachment_max_tokens": 0,
             "rpm_limit": 15,
-            "supports_thinking": false
+            "supports_thinking": false,
+            "multimodal": false,
+            "routable": false,
+            "rpd_limit": 5000,
+            "tpm_limit": 250000,
+            "tpd_limit": 5000000
         },
-        "OnDuty": {
+        "gemma-4-12b-qat": {
             "provider": "koboldcpp",
-            "display_name": "Gemma4 (QAT)",
-            "max_context_tokens": 16384,
-            "rag_budget_tokens": 1500,
-            "max_output_tokens": 10240,
+            "display_name": "Gemma 4 12B (QAT)",
+            "multimodal": true,
+            "max_context_tokens": 32768,
+            "rag_budget_tokens": 2000,
+            "max_output_tokens": 8192,
+            "attachment_max_tokens": 8192,
             "rpm_limit": 9999,
+            "tpm_limit": 1000000,
+            "tpd_limit": 5000000,
             "supports_thinking": true,
+            "routable": true,
             "port": 5001,
             "gguf_filename": "gemma-4-12B-QAT-Q4_K_XL.gguf",
-            "gpulayers": 50
+            "mmproj_filename": "mmproj-F16.gguf",
+            "mtp_filename": "mtp-gemma-4-Q8_0.gguf",
+            "visionmaxres": 2048,
+            "visionmaxtokens": 560,
+            "gpulayers": 50,
+            "jinja": true,
+            "jinja_tools": true,
+            "jinjathink": "false",
+            "chat_template_file": "gemma4_prefix_stable.jinja",
+            "swapadding": 4096,
+            "quantkv": "q8_0",
+            "batchsize": 1024
         },
-        "Manager": {
+        "Ternary-Bonsai-2.5": {
             "provider": "koboldcpp",
-            "display_name": "Manager",
+            "display_name": "Ternary-Bonsai-2.5",
+            "multimodal": true,
+            "max_context_tokens": 32768,
+            "rag_budget_tokens": 800,
+            "max_output_tokens": 8192,
+            "attachment_max_tokens": 4000,
+            "rpm_limit": 9999,
+            "tpm_limit": 1000000,
+            "tpd_limit": 5000000,
+            "supports_thinking": true,
+            "thinking_level": "medium",
+            "routable": false,
+            "port": 5004,
+            "gguf_filename": "Ternary-Bonsai-2.5-27B-Q2_0-mtp.gguf",
+            "gpulayers": 99,
+            "jinja": true,
+            "jinja_tools": true,
+            "chat_template_file": "bonsai_prefix_stable.jinja",
+            "usemtp": true,
+            "draft_max": 2,
+            "quantkv": "q8_0",
+            "batchsize": 1024,
+            "extra_flags": [
+                "--noshift"
+            ]
+        },
+        "Embedder": {
+            "provider": "koboldcpp",
+            "display_name": "Harrier OSS Embedding",
             "max_context_tokens": 8192,
-            "rag_budget_tokens": 1600,
-            "max_output_tokens": 2000,
+            "rag_budget_tokens": 0,
+            "max_output_tokens": 0,
+            "attachment_max_tokens": 0,
             "rpm_limit": 9999,
             "supports_thinking": false,
-            "port": 5002,
-            "gguf_filename": "Qwen3.5-4B-Q5_K_M.gguf",
-            "gpulayers": 32
+            "routable": false,
+            "port": 5003,
+            "gguf_filename": "harrier-oss-v1-0.6b.Q8_0.gguf",
+            "gpulayers": 0
+        },
+        "nvidia/nemotron-3-super-120b-a12b": {
+            "provider": "nvidia",
+            "display_name": "Nemotron 3 Super 120B",
+            "multimodal": false,
+            "max_context_tokens": 128000,
+            "rag_budget_tokens": 2000,
+            "max_output_tokens": 16384,
+            "attachment_max_tokens": 16000,
+            "rpm_limit": 40,
+            "rpd_limit": 1000,
+            "tpm_limit": 500000,
+            "tpd_limit": 5000000,
+            "supports_thinking": true,
+            "routable": false
+        },
+        "moonshotai/kimi-k3": {
+            "provider": "nvidia",
+            "display_name": "Kimi K3",
+            "multimodal": true,
+            "max_context_tokens": 128000,
+            "rag_budget_tokens": 2000,
+            "max_output_tokens": 16384,
+            "attachment_max_tokens": 16000,
+            "rpm_limit": 40,
+            "rpd_limit": 1000,
+            "tpm_limit": 500000,
+            "tpd_limit": 5000000,
+            "supports_thinking": true,
+            "routable": false
+        },
+        "deepseek-ai/deepseek-v4-pro-0813": {
+            "provider": "nvidia",
+            "display_name": "DeepSeek V4 Pro",
+            "multimodal": false,
+            "max_context_tokens": 128000,
+            "rag_budget_tokens": 8000,
+            "max_output_tokens": 16384,
+            "attachment_max_tokens": 16000,
+            "rpm_limit": 40,
+            "rpd_limit": 1000,
+            "tpm_limit": 500000,
+            "tpd_limit": 5000000,
+            "supports_thinking": true,
+            "routable": false
         }
     }
 }

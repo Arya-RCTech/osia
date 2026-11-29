@@ -1,22 +1,20 @@
-# Welcome to OSIA Setup! 🚀
+# OSIA Setup Guide
 
-Hello there! Welcome to OSIA (On-device Sovereign Intent Agent). Getting this local-first OS layer up and running takes just a few steps. This guide will walk you through the setup process on Linux so you can start chatting and executing tasks in no time.
+This guide walks through setting up **OSIA (On-device Sovereign Intent Agent)** on Linux.
 
-## 💻 Hardware Requirements
+## Hardware Requirements
 
-OSIA is designed to run locally, which means your hardware does the heavy lifting.
-- **Minimum:** 8GB VRAM (Great for smaller triage models like Qwen 4B).
-- **Recommended:** 12GB+ VRAM (Perfect for running our default workhorse, **Gemma 4 (12B)**, alongside your vector memory).
-- **No GPU?** - You can still run OSIA on your CPU, but I recommend running cloud models instead (for free).
+- **Minimum:** 8 GB VRAM (smaller local models, or CPU + cloud fallbacks)
+- **Recommended:** 12 GB+ VRAM (runs **Gemma 4 12B QAT** or **Ternary-Bonsai-2.5 27B Q2_0** locally via KoboldCpp Vulkan, alongside in-process GGUF embeddings and ONNX reranking)
+- **No GPU?** You can still run OSIA with cloud models (Gemini / Groq free tiers) while keeping memory and tools local.
+
 ---
 
-## 🛠️ Step 1: Python Environment Setup
+## 1. Python Backend Setup
 
-We highly recommend using a virtual environment to keep your dependencies tidy!
-
-1. Clone the repo and navigate into it — this is your project root:
+1. Clone the repository and enter the project root:
    ```bash
-   git clone https://github.com/<your-username>/osia.git
+   git clone https://github.com/Arya-RCTech/osia.git
    cd osia
    ```
 2. Create and activate a virtual environment:
@@ -24,80 +22,78 @@ We highly recommend using a virtual environment to keep your dependencies tidy!
    python3 -m venv venv
    source venv/bin/activate
    ```
-3. Install the required Python packages (including FastAPI, ChromaDB, FastEmbed, and our API clients):
+3. Install dependencies:
    ```bash
    pip install -r requirements.txt
    ```
 
 ---
 
-## 🔑 Step 2: Setting Up Your `.env` File
+## 2. Environment Variables (`.env`)
 
-OSIA uses a cloud fallback system for the heaviest tasks. The Hugging Face token isn't strictly required to run OSIA — its main job is caching: it prevents redundant re-downloads of models after major changes to `api.py` or `context_engine.py`. It's also handy if you want to download different embedding/tokenizer models from Hugging Face yourself, or swap the tokenizer entirely.
-
-1. Create a file named `.env` in the project root.
-2. Add the following keys to your `.env` file:
+Create a `.env` file in the project root. Local chat, memory, and file tools work offline; cloud keys are optional fallbacks.
 
 ```env
+# Optional cloud LLM fallbacks (free tiers available)
 GROQ_API_KEY=your_groq_key_here
 GEMINI_API_KEY=your_google_key_here
+
+# Optional: speeds up HuggingFace tokenizer/reranker caching
 HF_TOKEN=your_huggingface_token_here
+
+# Optional: web search & cloud PDF fallback (only used when Privacy Mode is OFF)
+TAVILY_API_KEY=your_tavily_key_here
+LLAMA_CLOUD_API_KEY=your_llamacloud_key_here
 ```
 
-**Where to get these keys (they are all free!):**
-- [Groq API Key](https://console.groq.com/keys) (For lightning-fast cloud fallback)
-- [Google Gemini API Key](https://aistudio.google.com/app/apikey) (For heavy-duty reasoning)
-- [Hugging Face Token](https://huggingface.co/settings/tokens) (Optional — speeds up caching and lets you swap embedding/tokenizer models)
+---
+
+## 3. Local Models & KoboldCpp
+
+OSIA manages KoboldCpp processes automatically — **do not launch KoboldCpp manually**, or you will hit port conflicts.
+
+1. Download the KoboldCpp binary (e.g. `koboldcpp-linux-x64-nocuda` for AMD/Intel Vulkan, or the CUDA build for NVIDIA) and place it in `koboldcpp/`.
+2. Place your `.gguf` model weights in `koboldcpp/`:
+   - **Local Chat LLM:** e.g. `gemma-4-12B-QAT-Q4_K_XL.gguf` (plus optional `mmproj-F16.gguf` for vision and `mtp-gemma-4-Q8_0.gguf` for speculative decoding)
+   - **Local Embedder:** `harrier-oss-v1-0.6b.Q8_0.gguf` (`microsoft/harrier-oss-v1-0.6b`, loaded in-process via `llama-cpp-python`)
+   - The prefix-stable Jinja templates (`koboldcpp/*.jinja`) are already included in this repo.
+3. Verify filenames, ports, and GPU flags in `backend/models.json` and `backend/kobold_manager.py`.
+   - Default GPU backend is **Vulkan** (`--usevulkan`). On NVIDIA, you can switch to `--usecublas` in `backend/kobold_manager.py`.
+   - **Gemma 4 KV-cache note:** avoid `q4_0` KV quantization; `q8_0` (`--quantkv q8_0`) is stable.
 
 ---
 
-## 🧠 Step 3: Local Models & Configuration
+## 4. Flutter Desktop UI
 
-By default, OSIA expects to run **Gemma 4** as its main "On Duty" model using **KoboldCpp**. 
+From `flutter_ui/`:
 
-- **If you have 12GB VRAM:** Stick with Gemma 4! Just ensure the `.gguf` file is placed inside the `koboldcpp/` directory.
-- **If you have less than 12GB VRAM:** You can easily swap to a lighter model (like Qwen 3.5 4B).
-- Make sure the exact file name is inserted inside `backend/models.json` under the `koboldcpp` key.
-
-### GPU Backend Configuration (NVIDIA / AMD / Intel)
-
-OSIA automatically manages and launches KoboldCpp instances for you in the background! **Do not run KoboldCpp manually**, or you will encounter port conflicts. 
-
-By default, OSIA is configured to use the **Vulkan** backend (`--usevulkan`), which works universally across AMD, Intel, and NVIDIA GPUs. However, if you have an NVIDIA GPU, you'll get better performance by switching to CUDA.
-
-To switch to CUDA (or tweak GPU offloading layers):
-1. Open `backend/kobold_manager.py`
-2. Look for the `cmd = [...]` list where the subprocess is configured.
-3. Change `"--usevulkan"` to `"--usecublas"`.
-4. (Optional) You can also adjust the fallback `"--gpulayers"` count if you need to manually control VRAM offloading.
-
-> ⚠️ **Quantization heads-up:** if you're running Gemma4-family models, avoid `q4_0` KV cache quantization — it's caused KV-cache crashes on this project due to an architecture incompatibility. `q4_K_M`/`q8_0` or similar have been stable instead.
-
-### Customizing Models (`backend/models.json`)
-You can tweak, disable, or swap out models based on your hardware directly inside `backend/models.json`. 
-Feel free to change the `default_chat_model` or adjust the `gpulayers` and `context_size` parameters for your specific GPU.
-
----
-
-## 🧪 Step 4: Run the Tests
-
-Want to make sure everything is wired up correctly before launching the UI? We have a comprehensive test suite ready for you.
-
-From your project root (with your virtual environment activated), simply run:
 ```bash
-pytest
+cd flutter_ui
+flutter pub get
+flutter build linux --release
 ```
-*Note: The test suite uses isolated mock databases, so it won't touch your actual chat history!*
+
+Copy the release bundle to `release/` (optional, used by `launch_osia.sh`):
+
+```bash
+mkdir -p ../release
+cp -a build/linux/x64/release/bundle/. ../release/
+```
+
+Then launch the full stack (backend + Flutter UI + clean shutdown trap) from the repo root:
+
+```bash
+./launch_osia.sh
+```
+
+Or during development, run `flutter run -d linux` from `flutter_ui/`.
 
 ---
 
-## 🐢 A Quick Heads-Up: The First Run
+## 5. Personalization & Tests
 
-The **entry point is *flutter_ui/lib/main.dart* Debug and run it**
-The very first time you launch OSIA or run a chat/test, it might feel a bit slow. **Don't panic!** 
-OSIA is busy downloading the FastEmbed ONNX models and setting up your local ChromaDB vector store. Once those files are safely cached on your machine, subsequent runs will be blazingly fast. ⚡
-Editing the user_profile.json with your personal information for relevance and memory is recommended for consistent memory.
----
-
-**You're all set!** Enjoy your new local-first AI operating system. 
-If you run into any quirks, double-check your `.env` keys and your model paths in `models.json`. Happy coding! 🎉
+- Edit `user_profile.json` with your preferences/context for consistent personalization.
+- Run the test suite (uses isolated temporary databases — safe to run anytime):
+  ```bash
+  pytest
+  ```

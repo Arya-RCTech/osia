@@ -53,7 +53,7 @@ class TestPromptBuilderAssembly:
         print(f"  ✓ Context has system instruction  ({r.elapsed_ms:.2f}ms, {len(messages)} messages)")
 
     def test_context_includes_required_sections(self, tmp_state):
-        """System instruction must include all required XML sections."""
+        """System instruction must hold static/session XML sections; per-turn dynamic sections live in user turn."""
         from prompt_builder import PromptBuilder
 
         def mock_cheap(messages, model_id, max_tokens=400):
@@ -63,23 +63,32 @@ class TestPromptBuilderAssembly:
             tmp_state, "test", "test-model", "cheap-model", mock_cheap
         )
         system = messages[0]["content"]
+        last_user = messages[-1]["content"]
 
-        required_sections = [
+        system_sections = [
             "<system_context>",
             "</system_context>",
             "<instructions>",
             "</instructions>",
-            "<long_term_memory>",
-            "</long_term_memory>",
             "<session_summary>",
             "</session_summary>",
+        ]
+        for section in system_sections:
+            assert section in system, f"Missing system section: {section}"
+
+        user_dynamic_sections = [
             "<internal_scratchpad>",
             "</internal_scratchpad>",
+            "<long_term_memory>",
+            "</long_term_memory>",
         ]
-
-        for section in required_sections:
-            assert section in system, f"Missing section: {section}"
-        print(f"  ✓ All required XML sections present")
+        for section in user_dynamic_sections:
+            assert section in last_user, f"Missing per-turn dynamic section in user turn: {section}"
+        assert "<internal_scratchpad>\n" not in system, "Per-turn <internal_scratchpad> section must not be in system prompt"
+        assert "</internal_scratchpad>" not in system
+        assert "<long_term_memory>\n" not in system, "Per-turn <long_term_memory> section must not be in system prompt"
+        assert "</long_term_memory>" not in system
+        print(f"  ✓ All required XML sections placed in KV-optimal order")
 
     def test_context_includes_user_message_with_timestamp(self, tmp_state):
         """The user message must be the last user-role message, with UTC timestamp appended."""
@@ -97,11 +106,53 @@ class TestPromptBuilderAssembly:
         assert len(user_messages) > 0
         last_user = user_messages[-1]["content"]
         assert "What time is it?" in last_user
-        assert "<current_time_utc>" in last_user
+        assert "<current_time_ist>" in last_user or "<current_time_utc>" in last_user
         print(f"  ✓ User message includes timestamp")
 
+    def test_available_tools_placement_and_kv_invariance(self, tmp_state):
+        """<available_tools> must NEVER be in system message, and must be at user prompt tail only when enabled."""
+        from prompt_builder import PromptBuilder
+
+        state = tmp_state
+        state.current_persona["tools"] = ["get_time", "read_file", "find_files"]
+
+        def mock_cheap(messages, model_id, max_tokens=400):
+            return "Summary."
+
+        # Case 1: enable_tools=False
+        messages_disabled, _ = PromptBuilder.prepare_context(
+            state, "hello world", "test-model", "cheap-model", mock_cheap, enable_tools=False
+        )
+        sys_disabled = messages_disabled[0]["content"]
+        user_disabled = messages_disabled[-1]["content"]
+
+        assert "<available_tools>" not in sys_disabled, "System message must never contain <available_tools>"
+        assert "<available_tools>" not in user_disabled, "User message must not contain <available_tools> when enable_tools=False"
+
+        # Case 2: enable_tools=True
+        messages_enabled, _ = PromptBuilder.prepare_context(
+            state, "hello world", "test-model", "cheap-model", mock_cheap, enable_tools=True
+        )
+        sys_enabled = messages_enabled[0]["content"]
+        user_enabled = messages_enabled[-1]["content"]
+
+        assert "<available_tools>" not in sys_enabled, "System message must never contain <available_tools> even when enabled"
+        assert "<available_tools>" in user_enabled, "User message must contain <available_tools> when enable_tools=True"
+        assert "Active tools: get_time, read_file, find_files" in user_enabled
+
+        # Verify <available_tools> is at the very tail of user message (after <current_time_ist> / <current_time_utc>)
+        time_pos = user_enabled.find("</current_time_ist>") if "</current_time_ist>" in user_enabled else user_enabled.find("</current_time_utc>")
+        tools_pos = user_enabled.find("<available_tools>")
+        assert time_pos != -1 and tools_pos != -1
+        assert tools_pos > time_pos, "<available_tools> must be placed after user prompt and timestamp at the tail"
+
+        # Verify system instruction KV cache invariance: sys_disabled must equal sys_enabled byte-for-byte!
+        assert sys_disabled == sys_enabled, "System instruction must be byte-for-byte identical regardless of enable_tools"
+        print(f"  ✓ <available_tools> placed at user tail with 100% system instruction KV invariance")
+
+
     def test_first_message_gets_thread_naming_directive(self, tmp_state):
-        """When thread has 0 messages, system instruction must include <thread_naming>."""
+        """When thread has 0 messages, current user turn must include <thread_naming> (keeping system prefix stable)."""
         from prompt_builder import PromptBuilder
 
         state = tmp_state
@@ -116,32 +167,46 @@ class TestPromptBuilderAssembly:
             state, "Hello!", "test-model", "cheap-model", mock_cheap
         )
         system = messages[0]["content"]
+        last_user = messages[-1]["content"]
 
-        assert "<thread_naming>" in system, \
-            "First message in new thread should have <thread_naming> directive"
-        assert "<thread_title>" in system
-        print(f"  ✓ First message gets thread naming directive")
+        assert "<thread_naming>" not in system, \
+            "<thread_naming> must not be in system instruction so Turn 1 -> Turn 2 keeps KV prefix identical"
+        assert "<thread_naming>" in last_user, \
+            "First message in new thread should have <thread_naming> directive in user turn"
+        assert "<thread_title>" in last_user
+        print(f"  ✓ First message gets thread naming directive in user turn")
 
     def test_subsequent_message_no_thread_naming(self, tmp_state):
-        """When thread already has messages, system instruction must NOT include <thread_naming>."""
+        """When thread already has messages, neither system nor user turn includes <thread_naming>, and system prefix matches Turn 1."""
         from prompt_builder import PromptBuilder
 
         state = tmp_state
-        # Add a message to the current thread
-        iso = "2026-06-15T12:00:00+00:00"
-        state.db.save_chat_rows(state.current_thread_id, "prev user", "prev ai", None, iso)
+        tid = state.db.create_thread("KV Thread Naming Parity")
+        state.db.current_thread_id = tid
 
         def mock_cheap(messages, model_id, max_tokens=400):
             return "Summary."
 
-        messages, _ = PromptBuilder.prepare_context(
+        turn1_msgs, _ = PromptBuilder.prepare_context(
+            state, "First!", "test-model", "cheap-model", mock_cheap
+        )
+
+        # Add a message to the current thread
+        iso = "2026-06-15T12:00:00+00:00"
+        state.db.save_chat_rows(state.current_thread_id, "prev user", "prev ai", None, iso)
+
+        turn2_msgs, _ = PromptBuilder.prepare_context(
             state, "Follow up", "test-model", "cheap-model", mock_cheap
         )
-        system = messages[0]["content"]
+        system = turn2_msgs[0]["content"]
+        last_user = turn2_msgs[-1]["content"]
 
-        assert "<thread_naming>" not in system, \
+        assert "<thread_naming>" not in system
+        assert "<thread_naming>" not in last_user, \
             "Subsequent messages should NOT have <thread_naming>"
-        print(f"  ✓ Subsequent message has no thread naming")
+        assert turn1_msgs[0]["content"] == turn2_msgs[0]["content"], \
+            "System instruction must remain byte-for-byte identical between Turn 1 and Turn 2"
+        print(f"  ✓ Subsequent message has no thread naming & preserves Turn 1 system KV prefix")
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -202,8 +267,8 @@ class TestRecentHistoryInContext:
             state, "Tell me more", "test-model", "cheap-model", mock_cheap
         )
 
-        # Find history messages (they have relative time prefixes)
-        history_msgs = [m for m in messages if m["role"] in ("user", "assistant") and "[" in m["content"]]
+        # Find history messages (between system message and current turn message)
+        history_msgs = [m for m in messages[1:-1] if m["role"] in ("user", "assistant")]
         assert len(history_msgs) > 0, "No history messages found in context"
         print(f"  ✓ Recent history included ({len(history_msgs)} messages)")
 
@@ -233,8 +298,8 @@ class TestRecentHistoryInContext:
 
         # Count history messages (between system and final user message)
         history_count = sum(
-            1 for m in messages
-            if m["role"] in ("user", "assistant") and "[" in m.get("content", "")
+            1 for m in messages[1:-1]
+            if m["role"] in ("user", "assistant")
         )
         # Should be at most VERBATIM_WINDOW
         assert history_count <= VERBATIM_WINDOW, \

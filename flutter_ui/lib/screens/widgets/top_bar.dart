@@ -3,198 +3,98 @@ import 'package:provider/provider.dart';
 import '../../providers/chat_provider.dart';
 import '../../theme/osia_theme.dart';
 
-/// Top bar with refresh button, status indicator, persona/model dropdowns,
-/// and current model label.
-class TopBar extends StatefulWidget {
+/// Minimal glassy top bar: status · [persona] [model] [unload] · routed model + ctx.
+class TopBar extends StatelessWidget {
   const TopBar({super.key});
-
-  @override
-  State<TopBar> createState() => _TopBarState();
-}
-
-class _TopBarState extends State<TopBar> with SingleTickerProviderStateMixin {
-  late final AnimationController _refreshSpinController;
-
-  @override
-  void initState() {
-    super.initState();
-    _refreshSpinController = AnimationController(
-      vsync: this,
-      duration: const Duration(milliseconds: 600),
-    );
-  }
-
-  @override
-  void dispose() {
-    _refreshSpinController.dispose();
-    super.dispose();
-  }
-
-  void _onRefresh(ChatProvider provider) {
-    _refreshSpinController.forward(from: 0);
-    provider.refreshUI();
-  }
 
   @override
   Widget build(BuildContext context) {
     final provider = context.watch<ChatProvider>();
-
     return Container(
       width: double.infinity,
-      padding: const EdgeInsets.symmetric(
-        horizontal: 16,
-        vertical: 10,
-      ),
-      decoration: const BoxDecoration(
-        color: OsiaColors.topBar,
-        border: Border(
-          bottom: BorderSide(color: OsiaColors.divider),
-        ),
-      ),
+      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
       child: Wrap(
         alignment: WrapAlignment.spaceBetween,
         crossAxisAlignment: WrapCrossAlignment.center,
-        spacing: 12,
-        runSpacing: 12,
+        spacing: 10,
+        runSpacing: 8,
         children: [
-          // Left: Refresh + Status
-          Row(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              _buildRefreshButton(provider),
-              const SizedBox(width: 12),
-              _buildStatusIndicator(provider),
-            ],
-          ),
-          
-          // Center: Dropdowns
+          _buildStatusIndicator(provider),
           Wrap(
-            spacing: 12,
-            runSpacing: 12,
+            spacing: 8,
+            runSpacing: 8,
+            crossAxisAlignment: WrapCrossAlignment.center,
             children: [
               _buildPersonaDropdown(provider),
               _buildModelDropdown(provider),
               if (provider.isSelectedModelRunning) _buildStopButton(context, provider),
             ],
           ),
-          
-          // Right: Model label
           if (provider.currentModelShort.isNotEmpty)
-            Padding(
-              padding: const EdgeInsets.only(right: 8.0),
-              child: Text(
-                provider.currentModelShort,
-                style: const TextStyle(
-                  color: OsiaColors.textMuted,
-                  fontSize: 12,
+            Row(mainAxisSize: MainAxisSize.min, children: [
+              Text(provider.currentModelShort,
+                  style: const TextStyle(color: OsiaColors.textMuted, fontSize: 12)),
+              if (provider.lastTokenUsage != null) ...[
+                const SizedBox(width: 8),
+                _Glass(
+                  radius: 8,
+                  padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+                  child: Text('${provider.lastTokenUsage!['total_tokens']} ctx',
+                      style: OsiaText.mono(size: 10.5, color: OsiaColors.textSecondary)),
                 ),
-              ),
-            ),
+              ],
+            ]),
         ],
-      ),
-    );
-  }
-
-  Widget _buildRefreshButton(ChatProvider provider) {
-    return RotationTransition(
-      turns: _refreshSpinController,
-      child: Material(
-        color: Colors.transparent,
-        shape: const CircleBorder(),
-        child: InkWell(
-          customBorder: const CircleBorder(),
-          onTap: () => _onRefresh(provider),
-          hoverColor: OsiaColors.accent.withValues(alpha: 0.1),
-          child: Padding(
-            padding: const EdgeInsets.all(6),
-            child: Icon(
-              Icons.refresh_rounded,
-              size: 20,
-              color: OsiaColors.accent.withValues(alpha: 0.8),
-            ),
-          ),
-        ),
       ),
     );
   }
 
   Widget _buildStatusIndicator(ChatProvider provider) {
-    Color dotColor;
-    switch (provider.status) {
-      case AppStatus.ready:
-        dotColor = OsiaColors.statusReady;
-        break;
-      case AppStatus.thinking:
-        dotColor = OsiaColors.statusThinking;
-        break;
-      case AppStatus.error:
-        dotColor = OsiaColors.statusError;
-        break;
-      case AppStatus.connecting:
-        dotColor = OsiaColors.statusThinking;
-        break;
-    }
-
-    return Row(
-      mainAxisSize: MainAxisSize.min,
-      children: [
-        _PulsingDot(color: dotColor, pulse: provider.status == AppStatus.thinking),
-        const SizedBox(width: 6),
-        Text(
-          provider.statusMessage,
-          style: const TextStyle(
-            color: OsiaColors.textSecondary,
-            fontSize: 13,
-          ),
-        ),
-      ],
-    );
+    final dotColor = switch (provider.status) {
+      AppStatus.ready => OsiaColors.statusReady,
+      AppStatus.thinking || AppStatus.connecting => OsiaColors.statusThinking,
+      AppStatus.error => OsiaColors.statusError,
+    };
+    return Row(mainAxisSize: MainAxisSize.min, children: [
+      _PulsingDot(color: dotColor, pulse: provider.status == AppStatus.thinking),
+      const SizedBox(width: 7),
+      Text(provider.statusMessage, style: const TextStyle(color: OsiaColors.textMuted, fontSize: 12.5)),
+    ]);
   }
 
-  Widget _buildPersonaDropdown(ChatProvider provider) {
-    return _StyledDropdown(
-      label: 'Personality',
-      value: provider.selectedPersona,
-      items: provider.personas
-          .map((p) => DropdownMenuItem(value: p.name, child: Text(p.label)))
-          .toList(),
-      onChanged: (val) {
-        if (val != null) provider.switchPersona(val);
-      },
-    );
-  }
+  Widget _buildPersonaDropdown(ChatProvider provider) => _GlassDropdown(
+        tooltip: 'Personality',
+        icon: Icons.person_outline_rounded,
+        value: provider.selectedPersona,
+        items: provider.personas.map((p) => DropdownMenuItem(value: p.name, child: Text(p.label))).toList(),
+        onChanged: (v) {
+          if (v != null) provider.switchPersona(v);
+        },
+        maxWidth: 130,
+      );
 
   Widget _buildModelDropdown(ChatProvider provider) {
     final models = provider.availableModels;
-
-    // Guard: if models haven't loaded yet, show a disabled placeholder so the
-    // dropdown slot still takes up space and doesn't shift the layout.
     if (models.isEmpty) {
-      return _StyledDropdown(
-        label: 'Model',
+      return const _GlassDropdown(
+        tooltip: 'Model',
+        icon: Icons.memory_rounded,
         value: '__loading__',
-        items: const [
-          DropdownMenuItem(value: '__loading__', child: Text('Loading...')),
-        ],
+        items: [DropdownMenuItem(value: '__loading__', child: Text('Loading...'))],
         onChanged: null,
+        maxWidth: 220,
       );
     }
-
-    // Ensure the currently selected value exists in the list.
-    // If not (e.g. models.json changed), fall back to the first entry.
-    final validValue = models.any((m) => m.id == provider.selectedModel)
-        ? provider.selectedModel
-        : models.first.id;
-
-    return _StyledDropdown(
-      label: 'Model',
-      value: validValue,
-      items: models
-          .map((m) => DropdownMenuItem(value: m.id, child: Text(m.label)))
-          .toList(),
-      onChanged: (val) {
-        if (val != null) provider.setModel(val); 
+    final valid = models.any((m) => m.id == provider.selectedModel) ? provider.selectedModel : models.first.id;
+    return _GlassDropdown(
+      tooltip: 'Model',
+      icon: Icons.memory_rounded,
+      value: valid,
+      items: models.map((m) => DropdownMenuItem(value: m.id, child: Text(m.label))).toList(),
+      onChanged: (v) {
+        if (v != null) provider.setModel(v);
       },
+      maxWidth: 230,
     );
   }
 
@@ -203,12 +103,12 @@ class _TopBarState extends State<TopBar> with SingleTickerProviderStateMixin {
       width: 36,
       height: 36,
       decoration: BoxDecoration(
-        border: Border.all(color: Colors.redAccent.withValues(alpha: 0.5)),
+        border: Border.all(color: OsiaColors.statusError.withValues(alpha: 0.5)),
         borderRadius: BorderRadius.circular(8),
       ),
       child: IconButton(
         icon: const Icon(Icons.stop_rounded),
-        color: Colors.redAccent,
+        color: OsiaColors.statusError,
         iconSize: 20,
         padding: EdgeInsets.zero,
         constraints: const BoxConstraints(),
@@ -247,64 +147,72 @@ class _TopBarState extends State<TopBar> with SingleTickerProviderStateMixin {
   }
 }
 
-// ── Styled Dropdown ─────────────────────────────────────────────────────────
+/// Translucent rounded "glass" container.
+class _Glass extends StatelessWidget {
+  final Widget child;
+  final double radius;
+  final EdgeInsetsGeometry padding;
+  const _Glass({required this.child, this.radius = 10, this.padding = EdgeInsets.zero});
 
-class _StyledDropdown extends StatelessWidget {
-  final String label;
-  final String value;
+  @override
+  Widget build(BuildContext context) => Container(
+        padding: padding,
+        decoration: BoxDecoration(
+          color: Colors.white.withValues(alpha: 0.045),
+          borderRadius: BorderRadius.circular(radius),
+          border: Border.all(color: Colors.white.withValues(alpha: 0.08)),
+        ),
+        child: child,
+      );
+}
+
+class _GlassDropdown extends StatelessWidget {
+  final String tooltip, value;
+  final IconData icon;
   final List<DropdownMenuItem<String>> items;
-  final ValueChanged<String?>? onChanged; // nullable = disabled
-
-  const _StyledDropdown({
-    required this.label,
+  final ValueChanged<String?>? onChanged;
+  final double maxWidth;
+  const _GlassDropdown({
+    required this.tooltip,
+    required this.icon,
     required this.value,
     required this.items,
     required this.onChanged,
+    required this.maxWidth,
   });
 
   @override
-  Widget build(BuildContext context) {
-    return Container(
-      constraints: const BoxConstraints(maxWidth: 260),
-      child: DropdownButtonFormField<String>(
-        initialValue: value,
-        items: items,
-        onChanged: onChanged,
-        dropdownColor: OsiaColors.surfaceVariant,
-        style: const TextStyle(
-          color: OsiaColors.textPrimary,
-          fontSize: 13,
-        ),
-        icon: const Icon(Icons.arrow_drop_down, color: OsiaColors.textMuted),
-        decoration: InputDecoration(
-          labelText: label,
-          labelStyle: TextStyle(
-            fontSize: 11,
-            color: OsiaColors.textMuted,
-          ),
-          filled: true,
-          fillColor: OsiaColors.surfaceVariant,
-          contentPadding:
-              const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
-          isDense: true,
-          border: OutlineInputBorder(
-            borderRadius: BorderRadius.circular(8),
-            borderSide: const BorderSide(color: OsiaColors.divider),
-          ),
-          enabledBorder: OutlineInputBorder(
-            borderRadius: BorderRadius.circular(8),
-            borderSide: const BorderSide(color: OsiaColors.divider),
-          ),
-          focusedBorder: OutlineInputBorder(
-            borderRadius: BorderRadius.circular(8),
-            borderSide: BorderSide(
-              color: OsiaColors.accent.withValues(alpha: 0.6),
+  Widget build(BuildContext context) => Tooltip(
+        message: tooltip,
+        child: _Glass(
+          radius: 10,
+          padding: const EdgeInsets.fromLTRB(10, 2, 6, 2),
+          child: ConstrainedBox(
+            constraints: BoxConstraints(maxWidth: maxWidth),
+            child: DropdownButtonHideUnderline(
+              child: DropdownButton<String>(
+                value: value,
+                items: items,
+                onChanged: onChanged,
+                isDense: true,
+                isExpanded: false,
+                dropdownColor: OsiaColors.surfaceVariant,
+                borderRadius: BorderRadius.circular(10),
+                style: const TextStyle(color: OsiaColors.textPrimary, fontSize: 13),
+                icon: const Icon(Icons.expand_more_rounded, size: 16, color: OsiaColors.textMuted),
+                selectedItemBuilder: (_) => [
+                  for (final it in items)
+                    Row(mainAxisSize: MainAxisSize.min, children: [
+                      Icon(icon, size: 14, color: OsiaColors.textMuted),
+                      const SizedBox(width: 6),
+                      Flexible(child: DefaultTextStyle.merge(overflow: TextOverflow.ellipsis, child: it.child)),
+                    ]),
+                ],
+              ),
             ),
           ),
         ),
-      ),
-    );
-  }
+      );
 }
 
 // ── Pulsing Status Dot ──────────────────────────────────────────────────────

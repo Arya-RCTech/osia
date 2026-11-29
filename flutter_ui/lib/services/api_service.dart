@@ -9,9 +9,28 @@ import '../models/chat_message.dart';
 class ApiService {
   final String baseUrl;
   final http.Client _client;
+  http.Client? _activeStreamClient;
 
   ApiService({this.baseUrl = 'http://127.0.0.1:8000'})
       : _client = http.Client();
+
+  /// Immediately close the active SSE stream socket (if any).
+  void abortActiveStream() {
+    final c = _activeStreamClient;
+    _activeStreamClient = null;
+    try {
+      c?.close();
+    } catch (_) {}
+  }
+
+  /// Tell the backend to immediately cancel active generation & running tools.
+  Future<void> cancelGeneration() async {
+    try {
+      await _client
+          .post(Uri.parse('$baseUrl/api/v1/chat/cancel'))
+          .timeout(const Duration(seconds: 2));
+    } catch (_) {}
+  }
 
   // ── Health ─────────────────────────────────────────────────────────────
 
@@ -21,6 +40,19 @@ class ApiService {
       final resp = await _client
           .get(Uri.parse('$baseUrl/api/v1/health'))
           .timeout(const Duration(seconds: 5));
+      if (resp.statusCode == 200) {
+        return jsonDecode(resp.body) as Map<String, dynamic>;
+      }
+    } catch (_) {}
+    return null;
+  }
+
+  /// Fetch live CPU, RAM, GPU, and mean TTFT metrics.
+  Future<Map<String, dynamic>?> getSystemMetrics() async {
+    try {
+      final resp = await _client
+          .get(Uri.parse('$baseUrl/api/v1/system/metrics'))
+          .timeout(const Duration(seconds: 2));
       if (resp.statusCode == 200) {
         return jsonDecode(resp.body) as Map<String, dynamic>;
       }
@@ -87,9 +119,10 @@ class ApiService {
   }
 
   /// Send a message and return the AI response data (response text + optional thread_name).
-  Future<Map<String, dynamic>> sendMessage(String message, {String? modelId, bool thinking = false}) async {
+  Future<Map<String, dynamic>> sendMessage(String message, {String? modelId, bool thinking = false, List<String>? images}) async {
     final body = <String, dynamic>{'message': message, 'thinking': thinking};
     if (modelId != null) body['model_id'] = modelId;
+    if (images != null && images.isNotEmpty) body['images'] = images;
 
     final resp = await _client
         .post(
@@ -113,34 +146,125 @@ class ApiService {
 
 
   /// Stream a message and return AI response data chunks.
-  Stream<Map<String, dynamic>> sendMessageStream(String message, {String? modelId, bool thinking = false}) async* {
+  Stream<Map<String, dynamic>> sendMessageStream(String message, {String? modelId, bool thinking = false, List<String>? images}) async* {
     final body = <String, dynamic>{'message': message, 'thinking': thinking};
     if (modelId != null) body['model_id'] = modelId;
+    if (images != null && images.isNotEmpty) body['images'] = images;
 
-    final request = http.Request('POST', Uri.parse('$baseUrl/api/v1/chat/stream'))
-      ..headers['Content-Type'] = 'application/json'
-      ..body = jsonEncode(body);
+    abortActiveStream();
+    final streamClient = http.Client();
+    _activeStreamClient = streamClient;
 
-    final response = await _client.send(request);
-    if (response.statusCode != 200) {
-      final errorBytes = await response.stream.toBytes();
-      throw HttpException('Chat stream failed: ${response.statusCode} — ${utf8.decode(errorBytes)}');
-    }
+    try {
+      final request = http.Request('POST', Uri.parse('$baseUrl/api/v1/chat/stream'))
+        ..headers['Content-Type'] = 'application/json'
+        ..body = jsonEncode(body);
 
-    // SSE parsing
-    final lineStream = response.stream
-        .transform(utf8.decoder)
-        .transform(const LineSplitter());
-
-    await for (final line in lineStream) {
-      if (line.startsWith('data: ')) {
-        final dataStr = line.substring(6).trim();
-        if (dataStr.isEmpty) continue;
-        try {
-          final data = jsonDecode(dataStr) as Map<String, dynamic>;
-          yield data;
-        } catch (_) {}
+      final response = await streamClient.send(request);
+      if (response.statusCode != 200) {
+        final errorBytes = await response.stream.toBytes();
+        throw HttpException('Chat stream failed: ${response.statusCode} — ${utf8.decode(errorBytes)}');
       }
+
+      // SSE parsing
+      final lineStream = response.stream
+          .transform(utf8.decoder)
+          .transform(const LineSplitter());
+
+      await for (final line in lineStream) {
+        if (line.startsWith('data: ')) {
+          final dataStr = line.substring(6).trim();
+          if (dataStr.isEmpty) continue;
+          try {
+            final data = jsonDecode(dataStr) as Map<String, dynamic>;
+            yield data;
+          } catch (_) {}
+        }
+      }
+    } finally {
+      if (identical(_activeStreamClient, streamClient)) {
+        _activeStreamClient = null;
+      }
+      try {
+        streamClient.close();
+      } catch (_) {}
+    }
+  }
+
+  /// Validate if attachments fit within the selected model's context window.
+  Future<Map<String, dynamic>?> validateAttachment(String modelId, int attachmentTokens, int promptTokens) async {
+    try {
+      final body = {
+        'model_id': modelId,
+        'attachment_token_count': attachmentTokens,
+        'user_prompt_tokens': promptTokens,
+      };
+      final resp = await _client
+          .post(
+            Uri.parse('$baseUrl/api/v1/attachments/validate'),
+            headers: {'Content-Type': 'application/json'},
+            body: jsonEncode(body),
+          )
+          .timeout(const Duration(seconds: 10));
+      if (resp.statusCode == 200) {
+        return jsonDecode(resp.body) as Map<String, dynamic>;
+      }
+    } catch (_) {}
+    return null;
+  }
+
+  /// Upload an attachment for preprocessing and get the server URL back.
+  Future<Map<String, dynamic>?> uploadAttachment(File file, int threadId) async {
+    try {
+      final request = http.MultipartRequest('POST', Uri.parse('$baseUrl/api/v1/attachments/upload'));
+      request.fields['thread_id'] = threadId.toString();
+      request.files.add(await http.MultipartFile.fromPath('file', file.path));
+      
+      final response = await _client.send(request).timeout(const Duration(seconds: 30));
+      if (response.statusCode == 200) {
+        final respStr = await response.stream.bytesToString();
+        return jsonDecode(respStr) as Map<String, dynamic>;
+      }
+    } catch (_) {}
+    return null;
+  }
+
+  /// Upload a document for backend injection and get the server URL back.
+  Future<Map<String, dynamic>?> uploadDocument(File file, int threadId, {bool privacyMode = true}) async {
+    try {
+      final request = http.MultipartRequest('POST', Uri.parse('$baseUrl/api/v1/attachments/upload_file'));
+      request.fields['thread_id'] = threadId.toString();
+      request.fields['privacy_mode'] = privacyMode.toString();
+      request.files.add(await http.MultipartFile.fromPath('file', file.path));
+      
+      final response = await _client.send(request);
+      if (response.statusCode == 200) {
+        final respStr = await response.stream.bytesToString();
+        return jsonDecode(respStr) as Map<String, dynamic>;
+      } else {
+        final respStr = await response.stream.bytesToString();
+        throw Exception(respStr);
+      }
+    } catch (e) {
+      rethrow;
+    }
+  }
+
+  // ── Tools ──────────────────────────────────────────────────────────────
+
+  /// Confirm or deny a destructive tool execution.
+  Future<bool> confirmTool(String taskId, String action) async {
+    try {
+      final resp = await _client
+          .post(
+            Uri.parse('$baseUrl/api/v1/tools/confirm'),
+            headers: {'Content-Type': 'application/json'},
+            body: jsonEncode({'task_id': taskId, 'action': action}),
+          )
+          .timeout(const Duration(seconds: 10));
+      return resp.statusCode == 200;
+    } catch (_) {
+      return false;
     }
   }
 
@@ -212,7 +336,7 @@ class ApiService {
 
   // ── Threads ────────────────────────────────────────────────────────────
 
-  /// List all threads.
+  /// List all threads (ordered by most recent activity).
   Future<List<ThreadInfo>> listThreads() async {
     final resp = await _client
         .get(Uri.parse('$baseUrl/api/v1/threads'))
@@ -224,6 +348,23 @@ class ApiService {
     return list
         .map((t) => ThreadInfo.fromJson(t as Map<String, dynamic>))
         .toList();
+  }
+
+  /// Search threads across their recent messages + titles, sorted by relevance & recency.
+  Future<List<ThreadInfo>> searchThreads(String query, {int recentLimit = 10}) async {
+    try {
+      final uri = Uri.parse('$baseUrl/api/v1/threads/search').replace(
+        queryParameters: {'q': query, 'recent_limit': '$recentLimit'},
+      );
+      final resp = await _client.get(uri).timeout(const Duration(seconds: 5));
+      if (resp.statusCode == 200) {
+        final list = jsonDecode(resp.body) as List<dynamic>;
+        return list
+            .map((t) => ThreadInfo.fromJson(t as Map<String, dynamic>))
+            .toList();
+      }
+    } catch (_) {}
+    return [];
   }
 
   /// Create a new thread.
@@ -288,5 +429,61 @@ class ApiService {
     }
   }
 
+  /// Fetch pinned items for a thread.
+  Future<Map<String, dynamic>?> getThreadPins(int threadId) async {
+    try {
+      final resp = await _client
+          .get(Uri.parse('$baseUrl/api/v1/threads/$threadId/pins'))
+          .timeout(const Duration(seconds: 10));
+      if (resp.statusCode == 200) {
+        return jsonDecode(resp.body) as Map<String, dynamic>;
+      }
+    } catch (_) {}
+    return null;
+  }
+
+  /// Pin or unpin a message for a thread.
+  Future<Map<String, dynamic>?> pinMessage(int threadId, int? messageId) async {
+    try {
+      final resp = await _client
+          .post(
+            Uri.parse('$baseUrl/api/v1/threads/$threadId/pin_message'),
+            headers: {'Content-Type': 'application/json'},
+            body: jsonEncode({'message_id': messageId}),
+          )
+          .timeout(const Duration(seconds: 10));
+      if (resp.statusCode == 200) {
+        return jsonDecode(resp.body) as Map<String, dynamic>;
+      } else {
+        final err = jsonDecode(resp.body);
+        throw Exception(err['detail'] ?? 'Failed to pin message');
+      }
+    } catch (e) {
+      rethrow;
+    }
+  }
+
+  /// Pin or unpin a document for a thread.
+  Future<Map<String, dynamic>?> pinDocument(int threadId, String? fileHash) async {
+    try {
+      final resp = await _client
+          .post(
+            Uri.parse('$baseUrl/api/v1/threads/$threadId/pin_document'),
+            headers: {'Content-Type': 'application/json'},
+            body: jsonEncode({'file_hash': fileHash}),
+          )
+          .timeout(const Duration(seconds: 10));
+      if (resp.statusCode == 200) {
+        return jsonDecode(resp.body) as Map<String, dynamic>;
+      } else {
+        final err = jsonDecode(resp.body);
+        throw Exception(err['detail'] ?? 'Failed to pin document');
+      }
+    } catch (e) {
+      rethrow;
+    }
+  }
+
   void dispose() => _client.close();
 }
+

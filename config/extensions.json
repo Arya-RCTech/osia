@@ -1,0 +1,5 @@
+{
+  "allowed_extensions": [
+    "txt", "md", "py", "json", "dart", "js", "html", "css", "csv", "yaml", "yml", "xml", "cpp", "h", "c", "java", "sh", "bat", "ini", "log", "sql", "kt", "swift", "rb", "go", "rs", "ts", "jsx", "tsx", "php", "pl", "r", "pdf", "docx", "pptx", "xlsx"
+  ]
+}

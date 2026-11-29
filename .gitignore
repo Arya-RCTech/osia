@@ -1,0 +1,59 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+*.egg-info/
+.pytest_cache/
+.coverage
+.venv/
+venv/
+
+# Secrets & local environment
+.env
+.env.*
+!.env.example
+
+# Personal data, databases & runtime logs
+database/
+*.db
+*.db-journal
+*.sqlite3
+*.log
+*.log.prev
+osia_console_dump.log
+
+# Models, weights, binaries & caches
+*.gguf
+*.bin
+*.onnx
+hf_cache/
+koboldcpp/*
+!koboldcpp/*.jinja
+!koboldcpp/README.md
+backend/*_embeddings_cache.json
+backend/seed_embeddings_cache.json
+
+# Benchmarks: keep scripts & Graphs/, ignore raw datasets/results/caches
+benchmarks/results/
+benchmarks/beir_data/
+benchmarks/LongMemEval/
+benchmarks/.bench_cache/
+benchmarks/llama_vulkan/
+
+# Flutter build & desktop release artifacts
+release/
+flutter_ui/build/
+flutter_ui/.dart_tool/
+flutter_ui/.flutter-plugins
+flutter_ui/.flutter-plugins-dependencies
+flutter_ui/linux/flutter/ephemeral/
+flutter_ui/windows/flutter/ephemeral/
+flutter_ui/macos/Flutter/ephemeral/
+OSIA.desktop
+
+# IDE & OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

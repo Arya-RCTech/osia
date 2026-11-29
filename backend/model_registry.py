@@ -29,10 +29,18 @@ class ModelRegistry:
     models.json without restarting the server (dev workflow).
     """
 
+    _MODEL_ALIASES = {
+        "OnDuty": "gemma-4-12b-qat",
+    }
+
     def __init__(self, path: Path = _MODELS_FILE):
         self._path = path
         self._data: dict = {}
         self.reload()
+
+    def resolve_model_id(self, model_id: str) -> str:
+        """Resolve legacy model aliases (e.g. 'OnDuty') to canonical models.json IDs."""
+        return self._MODEL_ALIASES.get(model_id, model_id)
 
     # -------------------------------------------------------------------------
     # Loader
@@ -64,7 +72,8 @@ class ModelRegistry:
     # -------------------------------------------------------------------------
     def get(self, model_id: str) -> dict:
         """Return the full config dict for a model, or {} if not found."""
-        return self._data.get("models", {}).get(model_id, {})
+        canonical_id = self.resolve_model_id(model_id)
+        return self._data.get("models", {}).get(canonical_id, {})
 
     def provider_for(self, model_id: str) -> str:
         """Return the provider name ('groq' or 'google') for a model."""
@@ -81,6 +90,27 @@ class ModelRegistry:
 
     def supports_thinking(self, model_id: str) -> bool:
         return self.get(model_id).get("supports_thinking", False)
+
+    def is_multimodal(self, model_id: str) -> bool:
+        return self.get(model_id).get("multimodal", False)
+
+    def is_routable(self, model_id: str) -> bool:
+        return self.get(model_id).get("routable", False)
+
+    def attachment_max_tokens(self, model_id: str) -> int:
+        return self.get(model_id).get("attachment_max_tokens", 2000)
+
+    def rpm_limit(self, model_id: str) -> int:
+        return self.get(model_id).get("rpm_limit", 30)
+
+    def rpd_limit(self, model_id: str) -> int:
+        return self.get(model_id).get("rpd_limit", 1000)
+
+    def tpm_limit(self, model_id: str) -> int:
+        return self.get(model_id).get("tpm_limit", 100000)
+
+    def tpd_limit(self, model_id: str) -> int:
+        return self.get(model_id).get("tpd_limit", 5000000)
 
     def get_port(self, model_id: str) -> int | None:
         return self.get(model_id).get("port")
@@ -123,35 +153,79 @@ class ModelRegistry:
         """Return the full {model_id: config} dict."""
         return self._data.get("models", {})
 
+    def routable_models(self) -> dict:
+        """Return only models marked as routable for auto-routing."""
+        return {mid: cfg for mid, cfg in self.all_models().items() if cfg.get("routable", False)}
+
+    def model_groups(self) -> dict:
+        """Return model_groups config (e.g. gemma_cloud, gemini_flash, summariser)."""
+        return self._data.get("model_groups", {})
+
+    def get_group_for_model(self, model_id: str) -> tuple[str | None, list[str]]:
+        """Find which group a model belongs to and return (group_name, group_members)."""
+        for group_name, members in self.model_groups().items():
+            if model_id in members:
+                return group_name, members
+        return None, [model_id]
+
     def for_api(self) -> list[dict]:
         """
         Return a JSON-serialisable list suitable for the /api/v1/models endpoint.
-        The default chat model is always returned first.
+        Order: Auto -> Gemma 4 12B (QAT) -> Gemini 3.8 Flash -> Qwen 3.8 local -> Gemma -> Qwen cloud -> Nvidia.
+        Internal models (Embedder, summariser, gpt-oss) are hidden.
         """
-        default_id = self.default_chat_model()
         models_dict = self.all_models()
+        hidden = {"Embedder", "gemini-3.5-flash-lite", "openai/gpt-oss-120b"}
 
-        result = []
-        # Default model first
-        if default_id and default_id in models_dict:
-            cfg = models_dict[default_id]
+        # Auto entry first
+        result = [{
+            "id": "auto",
+            "display_name": "Auto",
+            "provider": "auto",
+            "supports_thinking": True,
+            "multimodal": True,
+            "is_default": True,
+        }]
+
+        # Explicit ordering: gemma-4-12b-qat, Ternary-Bonsai-2.5, Gemini 3.8 Flash, Qwen local, Gemma, Qwen cloud, Nvidia
+        ordered_ids = [
+            "gemma-4-12b-qat",
+            "Ternary-Bonsai-2.5",
+            "gemini-3.8-flash",
+            "Qwen3.8-27B-IQ3",
+            "Qwen3.8-27B-Q2",
+            "gemma-4-31b-it",
+            "gemma-4-26b-a4b-it",
+            "qwen/qwen3.8-27b",
+            "Qwen3.5-4B",
+            "nvidia/nemotron-3-super-120b-a12b",
+            "moonshotai/kimi-k3",
+            "deepseek-ai/deepseek-v4-pro-0813",
+        ]
+
+        for model_id in ordered_ids:
+            if model_id in hidden or model_id not in models_dict:
+                continue
+            cfg = models_dict[model_id]
             result.append({
-                "id": default_id,
-                "display_name": cfg.get("display_name", default_id),
+                "id": model_id,
+                "display_name": cfg.get("display_name", model_id),
                 "provider": cfg.get("provider", "groq"),
                 "supports_thinking": cfg.get("supports_thinking", False),
-                "is_default": True,
+                "multimodal": cfg.get("multimodal", False),
+                "is_default": False,
             })
 
-        # Rest in insertion order
+        # Any remaining models not in ordered_ids (future-proofing)
         for model_id, cfg in models_dict.items():
-            if model_id == default_id:
+            if model_id in hidden or model_id in ordered_ids:
                 continue
             result.append({
                 "id": model_id,
                 "display_name": cfg.get("display_name", model_id),
                 "provider": cfg.get("provider", "groq"),
                 "supports_thinking": cfg.get("supports_thinking", False),
+                "multimodal": cfg.get("multimodal", False),
                 "is_default": False,
             })
 

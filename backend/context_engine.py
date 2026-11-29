@@ -1,12 +1,21 @@
+import re
+import copy
 import time
 import asyncio
+import concurrent.futures
 from model_registry import registry
 from state_manager import StateManager
 from prompt_builder import PromptBuilder
 from llm_transport import LLMTransport
-from stream_processor import StreamProcessor
+from stream_processor import StreamProcessor, extract_message_text
+from model_router import model_router, RoutingResult
+from context_trimmer import context_trimmer, ContextBudget
 from tools.tool_registry import tool_registry
 import json
+
+_TOOL_EXECUTOR = concurrent.futures.ThreadPoolExecutor(
+    max_workers=3, thread_name_prefix="osia_tool"
+)
 
 class ContextEngine:
     def __init__(self, groq_key=None, gemini_client=None, gemini_key_ignored=None):
@@ -17,11 +26,21 @@ class ContextEngine:
         
         self.chat_model = registry.default_chat_model()
         self.cheap_model = registry.default_cheap_model()
+        if self.cheap_model in ("gemma-4-12b-qat", "OnDuty") or registry.get_port(self.cheap_model) == 5001:
+            print("⚠️ Cheap model cannot be gemma-4-12b-qat (port 5001). Defaulting background summariser to gemini-3.5-flash-lite.")
+            self.cheap_model = "gemini-3.5-flash-lite"
         print(f"   -> Default chat model  : {self.chat_model}")
         print(f"   -> Background model    : {self.cheap_model}")
 
+        # Model router is a module-level singleton (already initialized)
+        print(f"   -> Model Router        : {'ready' if model_router else 'unavailable'}")
+
         print("✅ Osia Context Engine Online.")
 
+    @property
+    def db(self): return self.state.db
+    @property
+    def memory(self): return self.state.memory
     @property
     def current_thread_id(self): return self.state.current_thread_id
     @current_thread_id.setter
@@ -47,113 +66,1184 @@ class ContextEngine:
     def load_persona(self, persona_name): return self.state.load_persona(persona_name)
     def rename_thread(self, thread_id, new_name): return self.state.rename_thread(thread_id, new_name)
     def delete_thread(self, thread_id): return self.state.delete_thread(thread_id)
-    def save_interaction(self, user_msg, ai_msg, internal_note=None): return self.state.save_interaction(user_msg, ai_msg, internal_note)
+    def save_interaction(self, user_msg, ai_msg, internal_note=None, domains=None, attachments=None): return self.state.save_interaction(user_msg, ai_msg, internal_note, domains=domains, attachments=attachments)
     def switch_thread(self, new_thread_id): return self.state.switch_thread(new_thread_id)
 
-    def chat(self, user_message, model_id=None, thinking=False):
-        if not model_id: model_id = self.chat_model
-        
-        messages, original_user_msg = PromptBuilder.prepare_context(
-            self.state, user_message, model_id, self.cheap_model, self.transport.call_cheap_model
+    @staticmethod
+    def _should_enable_tools(user_message: str, prompt_type: str, persona_tools: list[str] | None) -> bool:
+        """
+        Deprecated wrapper: determines whether any tool packs are active for this prompt.
+        """
+        if not persona_tools:
+            return False
+        active_packs = tool_registry.resolve_active_tool_packs(user_message, prompt_type, persona_tools)
+        return bool(active_packs)
+
+    @staticmethod
+    def _log_tool_batch_requested(iteration: int, batch_items: list[dict], turn_total_requested: int) -> None:
+        """Logs requested tool names, per-turn counts, and pre-execution blocks without full schemas."""
+        labels = []
+        for item in batch_items:
+            raw_n = item.get("raw_name") or item.get("name", "")
+            eff_n = item.get("resolved_name") or item.get("name", "")
+            labels.append(f"{raw_n}->{eff_n}" if raw_n != eff_n else eff_n)
+        print(
+            f"🔧 [Tools] Iter {iteration} | requested {len(batch_items)} tool(s) "
+            f"(turn total: {turn_total_requested}): {', '.join(labels)}"
+        )
+        for item in batch_items:
+            status = item.get("status")
+            if status in ("duplicate", "validation_error"):
+                err = (item.get("response") or {}).get("error", "")
+                print(f"🔧 [Tool] '{item.get('name')}' {status} -> {err}")
+
+    @staticmethod
+    def _log_tool_turn_summary(turn_requested: int, turn_executed: int, tool_names: list[str]) -> None:
+        """Logs end-of-turn tool call totals to console when tools were requested."""
+        if turn_requested > 0:
+            print(
+                f"🔧 [Tools] Turn complete: {turn_executed} executed / "
+                f"{turn_requested} requested [{', '.join(tool_names)}]"
+            )
+
+    def _resolve_cheap_model_fn(self):
+        """Returns the function for the cheap summariser model using dispatch_manager."""
+        from dispatch_manager import dispatch_manager
+        return lambda messages, model_id, max_tokens=400: dispatch_manager.call_cheap_model(
+            messages, model_id, self.transport, max_tokens=max_tokens
         )
 
-        tool_names = self.current_persona.get("tools", [])
-        tools = tool_registry.get_schemas(tool_names) if tool_names else None
+    def _count_attachment_tokens(self, images):
+        """Estimate token count of all attachments including active 3-turn and pinned documents."""
+        total = 0
+        has_new_doc = False
+        if images:
+            for attachment_data in images:
+                att_clean = attachment_data.split('?')[0]
+                if att_clean.startswith("/attachments/documents/"):
+                    has_new_doc = True
+                    is_rag_query = ("mode=rag" in attachment_data)
+                    is_verbatim_query = ("mode=verbatim" in attachment_data)
 
-        start_time = time.time()
-        
-        while True:
-            try:
-                raw_response = self.transport.call_sync(model_id, messages, thinking=thinking, tools=tools)
-                
-                # Check if it's a dict containing tool_calls
-                if isinstance(raw_response, dict) and "tool_calls" in raw_response:
-                    tool_calls = raw_response["tool_calls"]
-                    
-                    messages.append({"role": "assistant", "content": "", "tool_calls": tool_calls})  # type: ignore
-                    
-                    for tc in tool_calls:
-                        if isinstance(tc, dict):
-                            func = tc.get("function", {})
-                            if isinstance(func, dict):
-                                name = func.get("name", "unknown")
-                                args = func.get("arguments", {})
-                                if isinstance(args, str):
-                                    try: args = json.loads(args)
-                                    except: args = {}
-                                    
-                                result = tool_registry.execute_tool(name, args)
-                                messages.append({"role": "tool", "name": name, "content": json.dumps(result)})
-                        
-                    continue # loop back to call model again
-                    
-                user_visible_response, internal_note_content = StreamProcessor._extract_scratchpad(self.state, raw_response)
-                thread_name = StreamProcessor._extract_thread_title(raw_response)
-                
-                if thread_name: self.rename_thread(self.current_thread_id, thread_name)
-                self.save_interaction(original_user_msg, user_visible_response, internal_note_content)
+                    db_doc = self.state.db.get_document_by_location(att_clean)
+                    is_rag = is_rag_query or (not is_verbatim_query and db_doc and (db_doc.get("approx_tokens", 0) > 16000 or db_doc.get("is_indexed")))
 
-                return user_visible_response, {"latency": round(time.time() - start_time, 2), "thread_name": thread_name}
-            except Exception as e:
-                return f"Error: {e}", None
-
-    async def chat_stream(self, user_message, model_id=None, thinking=False):
-        if not model_id: model_id = self.chat_model
-        
-        messages, original_user_msg = await asyncio.to_thread(
-            PromptBuilder.prepare_context, self.state, user_message, model_id, self.cheap_model, self.transport.call_cheap_model
-        )
-
-        tool_names = self.current_persona.get("tools", [])
-        tools = tool_registry.get_schemas(tool_names) if tool_names else None
-
-        start_time = time.time()
-        
-        while True:
-            tool_call_requests = []
-            assistant_content = ""
-            
-            async for chunk in StreamProcessor.process_stream(
-                self.state, self.transport, original_user_msg, messages, model_id, thinking, start_time, tools=tools
-            ):
-                if isinstance(chunk, dict):
-                    c_type = chunk.get("type")
-                    if c_type == "tool_call_request":
-                        calls = chunk.get("tool_calls", [])
-                        if isinstance(calls, list):
-                            tool_call_requests.extend(calls)
-                            for tc in calls:
-                                if isinstance(tc, dict):
-                                    func = tc.get("function", {})
-                                    if isinstance(func, dict):
-                                        yield {"type": "tool_call", "name": func.get("name", "unknown"), "status": "executing"}
-                        continue
-                        
-                    if c_type == "chunk":
-                        assistant_content += str(chunk.get("content", ""))
-                        
-                    if c_type == "done":
-                        if not chunk.get("has_tool_calls"):
-                            yield chunk
-                            return
+                    if is_rag:
+                        total += 2000  # RAG budget
+                    else:
+                        from pathlib import Path
+                        filepath = Path(__file__).parent.parent / "database" / att_clean.lstrip("/")
+                        if filepath.exists():
+                            try:
+                                content = filepath.read_text(encoding="utf-8")
+                                total += self.state.memory.count_tokens(content)
+                            except Exception:
+                                total += 500
+                        elif db_doc:
+                            total += db_doc.get("approx_tokens", 500)
                         else:
-                            break # execute tools
-                yield chunk
-            
-            if not tool_call_requests:
+                            total += 500
+                else:
+                    total += 560
+
+        # If no new document, check if a previous document is active within the 3-turn window
+        if not has_new_doc:
+            user_turn = 0
+            for msg in reversed(self.state.active_session):
+                if msg.get("role") == "user":
+                    user_turn += 1
+                    if user_turn <= 3:
+                        msg_atts = msg.get("attachments") or []
+                        doc_att = next((a for a in msg_atts if a.split('?')[0].startswith("/attachments/documents/")), None)
+                        if doc_att:
+                            att_clean = doc_att.split('?')[0]
+                            is_rag_query = ("mode=rag" in doc_att)
+                            is_verbatim_query = ("mode=verbatim" in doc_att)
+                            db_doc = self.state.db.get_document_by_location(att_clean)
+                            is_rag = is_rag_query or (not is_verbatim_query and db_doc and (db_doc.get("approx_tokens", 0) > 16000 or db_doc.get("is_indexed")))
+                            if is_rag:
+                                total += 2000
+                            elif db_doc:
+                                total += db_doc.get("approx_tokens", 500)
+                            break
+
+        # Check pinned document tokens
+        pins = self.state.db.get_thread_pins(self.state.current_thread_id)
+        if pins.get("pinned_doc_hash"):
+            p_doc = self.state.db.get_document_by_hash(pins["pinned_doc_hash"])
+            if p_doc:
+                if p_doc.get("is_indexed") or (p_doc.get("approx_tokens", 0) > 16000):
+                    total += 2000
+                else:
+                    total += p_doc.get("approx_tokens", 0)
+
+        return total
+
+    def chat(self, user_message, model_id=None, thinking=False, images=None):
+        from tools.tool_cancel import reset_cancel as tool_reset_cancel
+        tool_reset_cancel()
+
+        if not model_id or model_id == "auto":
+            model_id = None  # Will be routed
+
+        # Count attachment tokens for routing decisions
+        attachment_tokens = self._count_attachment_tokens(images)
+        user_prompt_tokens = self.state.memory.count_tokens(user_message)
+        total_tokens = user_prompt_tokens + attachment_tokens
+
+        # --- Run model router ---
+        routing_result = model_router.route(
+            user_message=user_message,
+            images=images,
+            total_tokens=total_tokens,
+            attachment_tokens=attachment_tokens,
+            model_id=model_id,
+        )
+        resolved_model = routing_result.model_id
+        if routing_result.thinking_enabled:
+            thinking = True
+
+        # --- Early parallel pre-warm for local KoboldCpp target ---
+        if registry.provider_for(resolved_model) == "koboldcpp":
+            import kobold_manager
+            kobold_manager.start_model_async(resolved_model)
+
+        # --- Validate if user bypass ---
+        if routing_result.is_bypass:
+            ok, warn = context_trimmer.validate_request(resolved_model, user_prompt_tokens, attachment_tokens)
+            if not ok:
+                return warn, {"latency": 0, "thread_name": None, "warning": warn}
+
+        # --- Get context budget ---
+        budget = context_trimmer.trim_rag_for_attachments(resolved_model, attachment_tokens, user_prompt_tokens)
+
+        # --- Resolve active tools via Domain-Pack Routing ---
+        has_active_doc = bool(images) or bool(self.state.active_rag_doc_hash)
+        if not has_active_doc:
+            user_turn = 0
+            for msg in reversed(self.state.active_session):
+                if msg.get("role") == "user":
+                    user_turn += 1
+                    if user_turn <= 3:
+                        msg_atts = msg.get("attachments") or []
+                        if any(a.split('?')[0].startswith("/attachments/documents/") for a in msg_atts):
+                            has_active_doc = True
+                            break
+            if not has_active_doc:
+                pins = self.state.db.get_thread_pins(self.state.current_thread_id)
+                if pins.get("pinned_doc_hash"):
+                    has_active_doc = True
+
+        sticky_packs = self.state.get_sticky_tool_packs()
+        tool_names = self.current_persona.get("tools", ["memory_query", "web_search", "eval_math", "music_control", "music_library"])
+        fresh_packs = tool_registry.resolve_active_tool_packs(
+            user_message, routing_result.prompt_type, tool_names,
+            sticky_packs=[], has_active_doc=has_active_doc
+        )
+        active_packs = tool_registry.resolve_active_tool_packs(
+            user_message, routing_result.prompt_type, tool_names,
+            sticky_packs=sticky_packs, has_active_doc=has_active_doc
+        )
+        active_tool_names = tool_registry.get_tools_for_packs(active_packs, tool_names)
+        tools = tool_registry.get_schemas(active_tool_names) if active_tool_names else None
+        schema_tokens = tool_registry.estimate_schemas_tokens(tools, self.state.memory.count_tokens)
+
+        # --- Build prompt ---
+        messages, original_user_msg = PromptBuilder.prepare_context(
+            self.state, user_message, resolved_model, self.cheap_model,
+            self._resolve_cheap_model_fn(), images, budget,
+            prompt_type_instruction=model_router.get_prompt_type_instruction(routing_result.prompt_type),
+            transport=self.transport,
+            enable_tools=bool(active_tool_names),
+            active_tool_names=active_tool_names,
+        )
+
+        prompt_tokens_est = sum(
+            self.state.memory.count_tokens(extract_message_text(m))
+            for m in messages
+        ) + schema_tokens + attachment_tokens
+
+        # --- Filter viable fallback chain using real prompt token estimate ---
+        from dispatch_manager import dispatch_manager
+        models_to_try = dispatch_manager.filter_viable_chain(
+            resolved_model,
+            routing_result.fallbacks or [],
+            estimated_tokens=prompt_tokens_est
+        )
+        if models_to_try:
+            resolved_model = models_to_try[0]
+            import kobold_manager
+            kobold_manager.start_model_async(resolved_model)
+
+        start_time = time.time()
+
+        last_error = None
+        executed_any_tool = False
+        executed_ledger: dict[tuple[str, str], dict] = {}
+
+        for try_idx, try_model in enumerate(models_to_try):
+            resolved_model = try_model
+            display_name = registry.get(resolved_model).get("display_name", resolved_model)
+            is_kobold = (registry.provider_for(resolved_model) == "koboldcpp")
+            sent_tools_in_turn = False
+            added_limit_nudge = False
+            current_messages = copy.deepcopy(messages)
+            has_error = False
+            iteration = 0
+            MAX_TOOL_ITERATIONS = 26  # 25 tool-calling iterations + 1 synthesis-only pass
+            seen_tool_calls = set()
+            force_text_only = False
+            max_loops = MAX_TOOL_ITERATIONS + 1
+            loop_count = 0
+            turn_tools_requested = 0
+            turn_tools_executed = 0
+            turn_tool_names: list[str] = []
+
+            while (iteration < MAX_TOOL_ITERATIONS or force_text_only) and loop_count < max_loops:
+                loop_count += 1
+                if not force_text_only:
+                    iteration += 1
+                try:
+                    synthesizing_only = force_text_only or iteration >= MAX_TOOL_ITERATIONS
+                    if synthesizing_only:
+                        active_tools = tools if (is_kobold and sent_tools_in_turn and tools) else None
+                        if iteration >= MAX_TOOL_ITERATIONS and not force_text_only and not added_limit_nudge:
+                            added_limit_nudge = True
+                            current_messages.append({
+                                "role": "user",
+                                "content": "[System: Tool limit reached. Do not call any more tools. Synthesize your final answer in plain text now.]"
+                            })
+                    else:
+                        active_tools = tools
+                        if active_tools:
+                            sent_tools_in_turn = True
+                    raw_response = self.transport.call_sync(resolved_model, current_messages, thinking=thinking, tools=active_tools)
+
+                    if isinstance(raw_response, dict) and "tool_calls" in raw_response and not force_text_only and iteration < MAX_TOOL_ITERATIONS:
+                        tool_calls = raw_response["tool_calls"]
+                        valid_tool_calls = []
+                        for i, tc in enumerate(tool_calls):
+                            if isinstance(tc, dict):
+                                func = tc.get("function", {})
+                                name = func.get("name", "")
+                                if name and name != "unknown":
+                                    call_id = tc.get("id") or f"call_{iteration}_{i}"
+                                    args = func.get("arguments", {})
+                                    if isinstance(args, str):
+                                        try:
+                                            args = json.loads(args)
+                                        except Exception:
+                                            args = tool_registry._parse_gemma_args(args)
+                                    valid_tool_calls.append({
+                                        "id": call_id,
+                                        "name": name,
+                                        "args": args
+                                    })
+
+                        if not valid_tool_calls:
+                            force_text_only = True
+                            current_messages.append({
+                                "role": "user",
+                                "content": "[System: Tool call request was invalid or empty. Please provide your answer in text.]"
+                            })
+                            continue
+
+                        # First pass: pre-validation, alias coercion, duplicate & ledger replay check
+                        batch_items = []
+                        all_duplicates = True
+                        for vtc in valid_tool_calls:
+                            call_id = vtc["id"]
+                            raw_name = vtc["name"]
+                            raw_args = vtc["args"]
+
+                            resolved_name, clean_args, val_error = tool_registry.validate_and_coerce_call(raw_name, raw_args)
+                            eff_name = resolved_name or raw_name
+                            eff_args = clean_args if clean_args is not None else raw_args
+                            call_sig = (eff_name, json.dumps(eff_args, sort_keys=True))
+
+                            if call_sig in seen_tool_calls:
+                                batch_items.append({
+                                    "call_id": call_id,
+                                    "raw_name": raw_name,
+                                    "name": eff_name,
+                                    "resolved_name": eff_name,
+                                    "clean_args": eff_args,
+                                    "call_sig": call_sig,
+                                    "status": "duplicate",
+                                    "response": {
+                                        "error": f"Duplicate tool call blocked: you already called '{eff_name}' with these exact arguments in this turn. Synthesize your final answer now using the results already gathered."
+                                    }
+                                })
+                            elif val_error is not None:
+                                all_duplicates = False
+                                seen_tool_calls.add(call_sig)
+                                batch_items.append({
+                                    "call_id": call_id,
+                                    "raw_name": raw_name,
+                                    "name": eff_name,
+                                    "resolved_name": eff_name,
+                                    "clean_args": eff_args,
+                                    "call_sig": call_sig,
+                                    "status": "validation_error",
+                                    "response": {"error": val_error}
+                                })
+                            elif call_sig in executed_ledger:
+                                all_duplicates = False
+                                seen_tool_calls.add(call_sig)
+                                batch_items.append({
+                                    "call_id": call_id,
+                                    "raw_name": raw_name,
+                                    "name": eff_name,
+                                    "resolved_name": eff_name,
+                                    "clean_args": eff_args,
+                                    "call_sig": call_sig,
+                                    "status": "replayed",
+                                    "executed": True,
+                                    "result": copy.deepcopy(executed_ledger[call_sig]),
+                                })
+                            else:
+                                all_duplicates = False
+                                seen_tool_calls.add(call_sig)
+                                if tool_registry.is_destructive(eff_name):
+                                    batch_items.append({
+                                        "call_id": call_id,
+                                        "raw_name": raw_name,
+                                        "name": eff_name,
+                                        "resolved_name": eff_name,
+                                        "clean_args": eff_args,
+                                        "call_sig": call_sig,
+                                        "status": "destructive"
+                                    })
+                                else:
+                                    batch_items.append({
+                                        "call_id": call_id,
+                                        "raw_name": raw_name,
+                                        "name": eff_name,
+                                        "resolved_name": eff_name,
+                                        "clean_args": eff_args,
+                                        "call_sig": call_sig,
+                                        "status": "safe"
+                                    })
+
+                        turn_tools_requested += len(batch_items)
+                        turn_tool_names.extend(item["resolved_name"] for item in batch_items)
+                        ContextEngine._log_tool_batch_requested(iteration, batch_items, turn_tools_requested)
+
+                        assistant_tool_calls = [
+                            {
+                                "id": item["call_id"],
+                                "type": "function",
+                                "function": {
+                                    "name": item["name"],
+                                    "arguments": json.dumps(item["clean_args"])
+                                }
+                            }
+                            for item in batch_items
+                        ]
+                        current_messages.append({
+                            "role": "assistant",
+                            "content": "",
+                            "tool_calls": assistant_tool_calls
+                        })
+
+                        if all_duplicates:
+                            for item in batch_items:
+                                current_messages.append({
+                                    "role": "tool",
+                                    "tool_call_id": item["call_id"],
+                                    "name": item["name"],
+                                    "content": json.dumps(item["response"])
+                                })
+                            force_text_only = True
+                            continue
+
+                        # Execute safe batch sequentially
+                        safe_batch = [item for item in batch_items if item["status"] == "safe"]
+                        for item in safe_batch:
+                            item["result"] = tool_registry.execute_validated_tool(item["resolved_name"], item["clean_args"])
+                            executed_ledger[item["call_sig"]] = copy.deepcopy(item["result"])
+
+                        # Execute destructive batch sequentially with safety_gate confirmation
+                        destructive_batch = [item for item in batch_items if item["status"] == "destructive"]
+                        for item in destructive_batch:
+                            from tools.safety_gate import create_pending_confirmation, wait_for_confirmation_sync
+                            conf = create_pending_confirmation(item["resolved_name"], item["clean_args"])
+                            decision = wait_for_confirmation_sync(conf["task_id"])
+                            if decision != "approve":
+                                print(f"🔧 [Tool] '{item['resolved_name']}' {decision} (not executed)")
+                                item["executed"] = False
+                                item["result"] = {"ok": False, "status": decision, "error": f"User {decision} execution of {item['resolved_name']}."}
+                            else:
+                                item["result"] = tool_registry.execute_validated_tool(item["resolved_name"], item["clean_args"])
+                                executed_ledger[item["call_sig"]] = copy.deepcopy(item["result"])
+
+                        # Process results and append tool responses in original order
+                        new_images = []
+                        for item in batch_items:
+                            if item["status"] in ("duplicate", "validation_error"):
+                                current_messages.append({
+                                    "role": "tool",
+                                    "tool_call_id": item["call_id"],
+                                    "name": item["name"],
+                                    "content": json.dumps(item["response"])
+                                })
+                            else:
+                                if item.get("executed", True):
+                                    turn_tools_executed += 1
+                                executed_any_tool = True
+                                result = item.get("result", {})
+                                resolved_name = item["resolved_name"]
+
+                                if resolved_name == "search_document" and isinstance(result, dict) and result.get("ok") and result.get("file_hash"):
+                                    if hasattr(self, "state") and hasattr(self.state, "set_active_rag_doc"):
+                                        self.state.set_active_rag_doc(result["file_hash"])
+
+                                if isinstance(result, dict) and "image_base64" in result:
+                                    new_images.append((result.get("path", ""), result["image_base64"]))
+                                    result = {k: v for k, v in result.items() if k != "image_base64"}
+
+                                projected = tool_registry.project_tool_output(
+                                    resolved_name, result, count_tokens_fn=self.state.memory.count_tokens
+                                )
+                                current_messages.append({
+                                    "role": "tool",
+                                    "tool_call_id": item["call_id"],
+                                    "name": item["name"],
+                                    "content": json.dumps(projected)
+                                })
+
+                        for img_path, img_b64 in new_images:
+                            current_messages.append({
+                                "role": "user",
+                                "content": [
+                                    {"type": "text", "text": f"[Image loaded by read_file: {img_path}]"},
+                                    {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{img_b64}"}}
+                                ]
+                            })
+
+                        continue
+
+                    if isinstance(raw_response, dict) and "tool_calls" in raw_response and not force_text_only:
+                        force_text_only = True
+                        if not added_limit_nudge:
+                            added_limit_nudge = True
+                            current_messages.append({
+                                "role": "user",
+                                "content": "[System: Tool limit reached. Do not call any more tools. Synthesize your final answer in plain text now.]"
+                            })
+                        continue
+
+                    if isinstance(raw_response, dict):
+                        raw_response = raw_response.get("content", "") or ""
+                    elif not isinstance(raw_response, str):
+                        raw_response = str(raw_response or "")
+
+                    user_visible_response, internal_note_content = StreamProcessor._extract_scratchpad(self.state, raw_response)
+                    user_visible_response = tool_registry.strip_gemma_tool_calls(user_visible_response)
+                    thread_name = StreamProcessor._extract_thread_title(raw_response)
+
+                    if thread_name: self.rename_thread(self.current_thread_id, thread_name)
+                    self.save_interaction(original_user_msg, user_visible_response, internal_note_content, attachments=images)
+
+                    out_toks = dispatch_manager.count_tokens(raw_response, resolved_model)
+                    dispatch_manager.record_usage(resolved_model, prompt_tokens_est + out_toks)
+
+                    self.state.record_turn_tool_activity(
+                        active_packs, executed_any_tool, freshly_activated_packs=fresh_packs
+                    )
+                    ContextEngine._log_tool_turn_summary(turn_tools_requested, turn_tools_executed, turn_tool_names)
+
+                    return user_visible_response, {
+                        "latency": round(time.time() - start_time, 2),
+                        "thread_name": thread_name,
+                        "model_id": resolved_model,
+                        "display_name": display_name,
+                        "prompt_type": routing_result.prompt_type,
+                        "total_tokens": prompt_tokens_est + out_toks,
+                    }
+                except Exception as e:
+                    last_error = e
+                    print(f"⚠️ Model {resolved_model} sync failed: {e}")
+                    has_error = True
+                    break
+
+            if not has_error:
                 break
-                
-            messages.append({"role": "assistant", "content": assistant_content, "tool_calls": tool_call_requests})  # type: ignore
+
+        self.state.record_turn_tool_activity(
+            active_packs, executed_any_tool, freshly_activated_packs=fresh_packs
+        )
+        return f"Error: All fallback models failed. Last error: {last_error}", None
+
+    async def chat_stream(self, user_message, model_id=None, thinking=False, images=None):
+        import time
+        t_ctx_start = time.perf_counter()
+        from tools.tool_cancel import reset_cancel as tool_reset_cancel
+        tool_reset_cancel()
+
+        if not model_id or model_id == "auto":
+            model_id = None  # Will be routed
+
+        # Count attachment tokens for routing decisions
+        attachment_tokens = self._count_attachment_tokens(images)
+        user_prompt_tokens = self.state.memory.count_tokens(user_message)
+        total_tokens = user_prompt_tokens + attachment_tokens
+
+        # --- Run model router ---
+        routing_result = model_router.route(
+            user_message=user_message,
+            images=images,
+            total_tokens=total_tokens,
+            attachment_tokens=attachment_tokens,
+            model_id=model_id,
+        )
+        resolved_model = routing_result.model_id
+        if routing_result.thinking_enabled:
+            thinking = True
+
+        print(f"⏱️ [context_engine.py] routing finished at: {time.perf_counter() - t_ctx_start:.3f}s")
+
+        # --- Early parallel pre-warm for local KoboldCpp target ---
+        if registry.provider_for(resolved_model) == "koboldcpp":
+            import kobold_manager
+            kobold_manager.start_model_async(resolved_model)
+
+        # --- Validate if user bypass ---
+        if routing_result.is_bypass:
+            ok, warn = context_trimmer.validate_request(resolved_model, user_prompt_tokens, attachment_tokens)
+            if not ok:
+                yield {"type": "error", "error": warn}
+                return
+
+        # --- Get context budget ---
+        budget = context_trimmer.trim_rag_for_attachments(resolved_model, attachment_tokens, user_prompt_tokens)
+
+        # --- Resolve active tools via Domain-Pack Routing ---
+        has_active_doc = bool(images) or bool(self.state.active_rag_doc_hash)
+        if not has_active_doc:
+            user_turn = 0
+            for msg in reversed(self.state.active_session):
+                if msg.get("role") == "user":
+                    user_turn += 1
+                    if user_turn <= 3:
+                        msg_atts = msg.get("attachments") or []
+                        if any(a.split('?')[0].startswith("/attachments/documents/") for a in msg_atts):
+                            has_active_doc = True
+                            break
+            if not has_active_doc:
+                pins = self.state.db.get_thread_pins(self.state.current_thread_id)
+                if pins.get("pinned_doc_hash"):
+                    has_active_doc = True
+
+        sticky_packs = self.state.get_sticky_tool_packs()
+        tool_names = self.current_persona.get("tools", ["memory_query", "web_search", "eval_math", "music_control", "music_library"])
+        fresh_packs = tool_registry.resolve_active_tool_packs(
+            user_message, routing_result.prompt_type, tool_names,
+            sticky_packs=[], has_active_doc=has_active_doc
+        )
+        active_packs = tool_registry.resolve_active_tool_packs(
+            user_message, routing_result.prompt_type, tool_names,
+            sticky_packs=sticky_packs, has_active_doc=has_active_doc
+        )
+        active_tool_names = tool_registry.get_tools_for_packs(active_packs, tool_names)
+        tools = tool_registry.get_schemas(active_tool_names) if active_tool_names else None
+        schema_tokens = tool_registry.estimate_schemas_tokens(tools, self.state.memory.count_tokens)
+        print(f"⏱️ [context_engine.py] tools fetched at: {time.perf_counter() - t_ctx_start:.3f}s (packs={active_packs}, tools={active_tool_names}, schema_tokens={schema_tokens})")
+
+        # --- Build prompt ---
+        messages, original_user_msg = await asyncio.to_thread(
+            PromptBuilder.prepare_context, self.state, user_message, resolved_model,
+            self.cheap_model, self._resolve_cheap_model_fn(), images, budget,
+            model_router.get_prompt_type_instruction(routing_result.prompt_type),
+            self.transport,
+            enable_tools=bool(active_tool_names),
+            active_tool_names=active_tool_names,
+        )
+        print(f"⏱️ [context_engine.py] prepare_context finished at: {time.perf_counter() - t_ctx_start:.3f}s")
+
+        # --- Emit token usage ---
+        prompt_tokens_est = sum(
+            self.state.memory.count_tokens(extract_message_text(m))
+            for m in messages
+        ) + schema_tokens + attachment_tokens
+        yield {
+            "type": "token_usage",
+            "model_id": resolved_model,
+            "prompt_tokens": prompt_tokens_est,
+            "schema_tokens": schema_tokens,
+            "attachment_tokens": attachment_tokens,
+            "rag_budget": budget.rag_budget,
+            "total_tokens": total_tokens + schema_tokens,
+        }
+
+        start_time = time.time()
+        
+        from dispatch_manager import dispatch_manager
+        models_to_try = dispatch_manager.filter_viable_chain(
+            resolved_model,
+            routing_result.fallbacks or [],
+            estimated_tokens=prompt_tokens_est
+        )
+        if not models_to_try:
+            display_name = registry.get(resolved_model).get("display_name", resolved_model)
+            self.state.record_turn_tool_activity(
+                active_packs, False, freshly_activated_packs=fresh_packs
+            )
+            yield {"type": "error", "error": "No viable model available."}
+            yield {
+                "type": "done",
+                "latency": round(time.time() - start_time, 2),
+                "thread_name": None,
+                "scratchpad": None,
+                "has_tool_calls": False,
+                "model_id": resolved_model,
+                "display_name": display_name,
+                "prompt_type": routing_result.prompt_type,
+                "prompt_tokens": prompt_tokens_est,
+                "output_tokens": 0,
+                "total_tokens": prompt_tokens_est,
+            }
+            return
+
+        resolved_model = models_to_try[0]
+        import kobold_manager
+        kobold_manager.start_model_async(resolved_model)
+        
+        # If router primary was skipped due to TPM exhaustion or cooldown, notify UI
+        display_name = registry.get(resolved_model).get("display_name", resolved_model)
+        yield {
+            "type": "model_selected",
+            "model_id": resolved_model,
+            "display_name": display_name,
+            "prompt_type": routing_result.prompt_type,
+            "difficulty": routing_result.difficulty,
+            "is_auto": not routing_result.is_bypass,
+        }
+
+        last_error = None
+        executed_any_tool = False
+        executed_ledger: dict[tuple[str, str], dict] = {}
+        yielded_any_chunk = False
+        loop = asyncio.get_running_loop()
+
+        for try_idx, try_model in enumerate(models_to_try):
+            resolved_model = try_model
+            display_name = registry.get(resolved_model).get("display_name", resolved_model)
+
+            if try_idx > 0:
+                print(f"🔄 Falling back to {resolved_model}...")
+                if yielded_any_chunk:
+                    yield {"type": "reset"}
+                    yielded_any_chunk = False
+                yield {
+                    "type": "model_selected",
+                    "model_id": resolved_model,
+                    "display_name": display_name,
+                    "prompt_type": routing_result.prompt_type,
+                    "difficulty": routing_result.difficulty,
+                    "is_auto": not routing_result.is_bypass,
+                }
+
+            has_error = False
+            is_kobold = (registry.provider_for(resolved_model) == "koboldcpp")
+            model_cfg = registry.get(resolved_model)
+            is_recurrent_kobold = bool(
+                is_kobold and ("bonsai" in resolved_model.lower() or model_cfg.get("recurrent_prefix_cache"))
+            )
+            current_messages = copy.deepcopy(messages)
+            current_tools_sig = tuple(active_tool_names)
+            if (
+                is_recurrent_kobold
+                and len(current_messages) >= 2
+                and current_messages[0].get("role") == "system"
+                and hasattr(self.state, "get_recurrent_prefix_cache")
+            ):
+                rcache = self.state.get_recurrent_prefix_cache(self.state.current_thread_id)
+                if (
+                    rcache
+                    and rcache.get("model_id") == resolved_model
+                    and rcache.get("system") == current_messages[0].get("content")
+                    and rcache.get("thinking") == thinking
+                    and rcache.get("tools_sig") == current_tools_sig
+                    and len(rcache.get("messages", [])) < 36
+                ):
+                    cached_msgs = rcache["messages"]
+                    cached_toks = sum(
+                        self.state.memory.count_tokens(extract_message_text(m))
+                        for m in cached_msgs
+                    )
+                    if cached_toks + schema_tokens < 20000:
+                        current_messages = [current_messages[0]] + copy.deepcopy(cached_msgs) + [current_messages[-1]]
+            iteration = 0
+            MAX_TOOL_ITERATIONS = 26  # 25 tool-calling iterations + 1 synthesis-only pass
+            seen_tool_calls = set()
+            web_sources: list[dict] = []
+            seen_source_urls: set[str] = set()
+            force_text_only = False
+            max_loops = MAX_TOOL_ITERATIONS + 1
+            loop_count = 0
+            turn_tools_requested = 0
+            turn_tools_executed = 0
+            turn_tool_names: list[str] = []
+            sent_tools_in_turn = False
+            added_limit_nudge = False
+
+            while (iteration < MAX_TOOL_ITERATIONS or force_text_only) and loop_count < max_loops:
+                loop_count += 1
+                if not force_text_only:
+                    iteration += 1
+                tool_call_requests = []
+                assistant_content = ""
+                synthesizing_only = force_text_only or iteration >= MAX_TOOL_ITERATIONS
+                allow_tool_parsing = not synthesizing_only
+                if synthesizing_only:
+                    active_tools = tools if (is_kobold and sent_tools_in_turn and tools) else None
+                    if iteration >= MAX_TOOL_ITERATIONS and not force_text_only and not added_limit_nudge:
+                        added_limit_nudge = True
+                        current_messages.append({
+                            "role": "user",
+                            "content": "[System: Tool limit reached. Do not call any more tools. Synthesize your final answer in plain text now.]"
+                        })
+                else:
+                    active_tools = tools
+                    if active_tools:
+                        sent_tools_in_turn = True
+
+                async for chunk in StreamProcessor.process_stream(
+                    self.state, self.transport, original_user_msg, current_messages, resolved_model,
+                    thinking, start_time, tools=active_tools, attachments=images,
+                    allow_tool_parsing=allow_tool_parsing, schema_tokens=(schema_tokens if active_tools else 0)
+                ):
+                    if isinstance(chunk, dict):
+                        c_type = chunk.get("type")
+
+                        if c_type == "error":
+                            has_error = True
+                            last_error = chunk.get("error", "Unknown error")
+                            print(f"⚠️ Model {resolved_model} stream failed: {last_error}")
+                            break
+
+                        if c_type == "tool_call_request":
+                            calls = chunk.get("tool_calls", [])
+                            if isinstance(calls, list):
+                                tool_call_requests.extend(calls)
+                            continue
+
+                        if c_type == "chunk":
+                            yielded_any_chunk = True
+                            assistant_content += str(chunk.get("content", ""))
+
+                        if c_type == "done":
+                            raw_final_resp = chunk.pop("_raw_response", None)
+                            if not chunk.get("has_tool_calls"):
+                                if is_recurrent_kobold and isinstance(raw_final_resp, str) and current_messages:
+                                    r_matches = re.findall(
+                                        r"<\|?channel>thought\s*(.*?)\s*<channel\|>",
+                                        raw_final_resp,
+                                        flags=re.DOTALL | re.IGNORECASE,
+                                    )
+                                    clean_raw = re.sub(
+                                        r"<\|?channel>thought.*?<channel\|>",
+                                        "",
+                                        raw_final_resp,
+                                        flags=re.DOTALL | re.IGNORECASE,
+                                    )
+                                    clean_raw = re.sub(
+                                        r"</?channel\|?>|<\|?channel>(?:t(?:h(?:o(?:u(?:g(?:h(?:t)?)?)?)?)?)?)?",
+                                        "",
+                                        clean_raw,
+                                        flags=re.IGNORECASE,
+                                    ).strip()
+                                    final_reasoning = "\n".join(m.strip() for m in r_matches if m.strip())
+                                    final_asst_msg: dict = {"role": "assistant", "content": clean_raw}
+                                    if thinking and final_reasoning:
+                                        final_asst_msg["reasoning_content"] = final_reasoning
+                                    if hasattr(self.state, "set_recurrent_prefix_cache"):
+                                        self.state.set_recurrent_prefix_cache(
+                                            self.state.current_thread_id,
+                                            resolved_model,
+                                            str(current_messages[0].get("content", "")),
+                                            copy.deepcopy(current_messages[1:]) + [final_asst_msg],
+                                            thinking,
+                                            tools_sig=current_tools_sig,
+                                        )
+                                elif hasattr(self.state, "clear_recurrent_prefix_cache"):
+                                    self.state.clear_recurrent_prefix_cache(self.state.current_thread_id)
+                                # Inject routing info into done event
+                                chunk["model_id"] = resolved_model  # type: ignore
+                                chunk["display_name"] = display_name  # type: ignore
+                                chunk["prompt_type"] = routing_result.prompt_type  # type: ignore
+                                chunk["prompt_tokens"] = prompt_tokens_est  # type: ignore
+                                chunk["total_tokens"] = prompt_tokens_est + chunk.get("output_tokens", 0)  # type: ignore
+                                if web_sources:
+                                    chunk["sources"] = list(web_sources)  # type: ignore
+                                yield chunk
+                                self.state.record_turn_tool_activity(
+                                    active_packs, executed_any_tool, freshly_activated_packs=fresh_packs
+                                )
+                                ContextEngine._log_tool_turn_summary(turn_tools_requested, turn_tools_executed, turn_tool_names)
+                                return
+                            else:
+                                if isinstance(raw_final_resp, str) and raw_final_resp:
+                                    assistant_content = raw_final_resp
+                                break
+
+                    if not has_error:
+                        yield chunk
+
+                if has_error:
+                    break # Break out of tool call loop, try next fallback model
+
+                if not tool_call_requests:
+                    force_text_only = True
+                    continue
+
+                # Filter out empty or unknown tool calls and parse string args
+                valid_tool_calls = []
+                for i, tc in enumerate(tool_call_requests):
+                    if isinstance(tc, dict):
+                        func = tc.get("function", {})
+                        name = func.get("name", "")
+                        if name and name != "unknown":
+                            call_id = tc.get("id") or f"call_{iteration}_{i}"
+                            raw_args_val = func.get("arguments", {})
+                            raw_args_from_transport = func.get("raw_arguments")
+                            if isinstance(raw_args_from_transport, str) and raw_args_from_transport.strip():
+                                raw_args_str = raw_args_from_transport
+                            elif isinstance(raw_args_val, str):
+                                raw_args_str = raw_args_val
+                            else:
+                                raw_args_str = json.dumps(raw_args_val)
+                            args = raw_args_val
+                            if isinstance(args, str):
+                                try:
+                                    args = json.loads(args)
+                                except Exception:
+                                    args = tool_registry._parse_gemma_args(args)
+                            valid_tool_calls.append({
+                                "id": call_id,
+                                "name": name,
+                                "args": args,
+                                "raw_args_str": raw_args_str,
+                            })
+
+                if not valid_tool_calls:
+                    force_text_only = True
+                    current_messages.append({
+                        "role": "user",
+                        "content": "[System: Tool call request was invalid or empty. Please provide your answer in text.]"
+                    })
+                    continue
+
+                # First pass: pre-validation, alias coercion, duplicate & ledger replay check
+                batch_items = []
+                all_duplicates = True
+                for vtc in valid_tool_calls:
+                    call_id = vtc["id"]
+                    raw_name = vtc["name"]
+                    raw_args = vtc["args"]
+                    raw_args_str = vtc.get("raw_args_str")
+
+                    resolved_name, clean_args, val_error = tool_registry.validate_and_coerce_call(raw_name, raw_args)
+                    eff_name = resolved_name or raw_name
+                    eff_args = clean_args if clean_args is not None else raw_args
+                    call_sig = (eff_name, json.dumps(eff_args, sort_keys=True))
+
+                    if call_sig in seen_tool_calls:
+                        batch_items.append({
+                            "call_id": call_id,
+                            "raw_name": raw_name,
+                            "raw_args_str": raw_args_str,
+                            "name": eff_name,
+                            "resolved_name": eff_name,
+                            "clean_args": eff_args,
+                            "call_sig": call_sig,
+                            "status": "duplicate",
+                            "response": {
+                                "error": f"Duplicate tool call blocked: you already called '{eff_name}' with these exact arguments in this turn. Synthesize your final answer now using the results already gathered."
+                            }
+                        })
+                    elif val_error is not None:
+                        all_duplicates = False
+                        seen_tool_calls.add(call_sig)
+                        batch_items.append({
+                            "call_id": call_id,
+                            "raw_name": raw_name,
+                            "raw_args_str": raw_args_str,
+                            "name": eff_name,
+                            "resolved_name": eff_name,
+                            "clean_args": eff_args,
+                            "call_sig": call_sig,
+                            "status": "validation_error",
+                            "response": {"error": val_error}
+                        })
+                    elif call_sig in executed_ledger:
+                        all_duplicates = False
+                        seen_tool_calls.add(call_sig)
+                        batch_items.append({
+                            "call_id": call_id,
+                            "raw_name": raw_name,
+                            "raw_args_str": raw_args_str,
+                            "name": eff_name,
+                            "resolved_name": eff_name,
+                            "clean_args": eff_args,
+                            "call_sig": call_sig,
+                            "status": "replayed",
+                            "executed": True,
+                            "result": copy.deepcopy(executed_ledger[call_sig]),
+                        })
+                    else:
+                        all_duplicates = False
+                        seen_tool_calls.add(call_sig)
+                        if tool_registry.is_destructive(eff_name):
+                            batch_items.append({
+                                "call_id": call_id,
+                                "raw_name": raw_name,
+                                "raw_args_str": raw_args_str,
+                                "name": eff_name,
+                                "resolved_name": eff_name,
+                                "clean_args": eff_args,
+                                "call_sig": call_sig,
+                                "status": "destructive"
+                            })
+                        else:
+                            batch_items.append({
+                                "call_id": call_id,
+                                "raw_name": raw_name,
+                                "raw_args_str": raw_args_str,
+                                "name": eff_name,
+                                "resolved_name": eff_name,
+                                "clean_args": eff_args,
+                                "call_sig": call_sig,
+                                "status": "safe"
+                            })
+
+                turn_tools_requested += len(batch_items)
+                turn_tool_names.extend(item["resolved_name"] for item in batch_items)
+                ContextEngine._log_tool_batch_requested(iteration, batch_items, turn_tools_requested)
+
+                # Standard OpenAI tool_calls structure for assistant message (preserving reasoning in thinking turns)
+                thought_matches = re.findall(
+                    r"<\|?channel>thought\s*(.*?)\s*<channel\|>",
+                    assistant_content,
+                    flags=re.DOTALL | re.IGNORECASE,
+                )
+                clean_assistant_content = re.sub(
+                    r"<\|?channel>thought.*?<channel\|>",
+                    "",
+                    assistant_content,
+                    flags=re.DOTALL | re.IGNORECASE,
+                )
+                unclosed_thought = re.search(
+                    r"<\|?channel>thought\s*(.*)$",
+                    clean_assistant_content,
+                    flags=re.DOTALL | re.IGNORECASE,
+                )
+                if unclosed_thought:
+                    if unclosed_thought.group(1).strip():
+                        thought_matches.append(unclosed_thought.group(1))
+                    clean_assistant_content = clean_assistant_content[: unclosed_thought.start()]
+                assistant_reasoning = "\n".join(m.strip() for m in thought_matches if m.strip())
+                clean_assistant_content = re.sub(
+                    r"</?channel\|?>|<\|?channel>(?:t(?:h(?:o(?:u(?:g(?:h(?:t)?)?)?)?)?)?)?",
+                    "",
+                    clean_assistant_content,
+                    flags=re.IGNORECASE,
+                ).strip()
+                assistant_tool_calls = [
+                    {
+                        "id": item["call_id"],
+                        "type": "function",
+                        "function": {
+                            "name": item.get("raw_name") or item["name"],
+                            "arguments": item.get("raw_args_str") if item.get("raw_args_str") is not None else json.dumps(item["clean_args"])
+                        }
+                    }
+                    for item in batch_items
+                ]
+                assistant_msg: dict = {
+                    "role": "assistant",
+                    "content": clean_assistant_content,
+                    "tool_calls": assistant_tool_calls,
+                }
+                if thinking and assistant_reasoning:
+                    assistant_msg["reasoning_content"] = assistant_reasoning
+                current_messages.append(assistant_msg)
+
+                if all_duplicates:
+                    for item in batch_items:
+                        current_messages.append({
+                            "role": "tool",
+                            "tool_call_id": item["call_id"],
+                            "name": item["name"],
+                            "content": json.dumps(item["response"])
+                        })
+                    force_text_only = True
+                    continue
+
+                # Safe batch execution: concurrently via bounded _TOOL_EXECUTOR (cancellable)
+                from tools.tool_cancel import is_cancelled as tool_is_cancelled, request_cancel as tool_request_cancel
+
+                safe_batch = [item for item in batch_items if item["status"] == "safe"]
+                if safe_batch:
+                    for item in safe_batch:
+                        yield {"type": "tool_call", "name": item["name"], "status": "executing"}
+                    try:
+                        safe_results = await asyncio.gather(*(
+                            loop.run_in_executor(
+                                _TOOL_EXECUTOR,
+                                tool_registry.execute_validated_tool,
+                                item["resolved_name"],
+                                item["clean_args"],
+                            )
+                            for item in safe_batch
+                        ))
+                    except asyncio.CancelledError:
+                        tool_request_cancel()
+                        raise
+                    if tool_is_cancelled():
+                        return
+                    for item, res in zip(safe_batch, safe_results):
+                        item["result"] = res
+                        executed_ledger[item["call_sig"]] = copy.deepcopy(res)
+                        yield {"type": "tool_call", "name": item["name"], "status": "completed"}
+
+                # Destructive batch execution: sequentially with safety_gate confirmation (cancellable)
+                destructive_batch = [item for item in batch_items if item["status"] == "destructive"]
+                for item in destructive_batch:
+                    if tool_is_cancelled():
+                        return
+                    from tools.safety_gate import create_pending_confirmation, wait_for_confirmation
+                    conf = create_pending_confirmation(item["resolved_name"], item["clean_args"])
+                    yield {
+                        "type": "confirm",
+                        "task_id": conf["task_id"],
+                        "action": item["resolved_name"],
+                        "args": item["clean_args"],
+                        "preview": conf["preview"],
+                    }
+                    try:
+                        decision = await wait_for_confirmation(conf["task_id"])
+                    except asyncio.CancelledError:
+                        tool_request_cancel()
+                        raise
+                    if tool_is_cancelled():
+                        return
+                    if decision != "approve":
+                        print(f"🔧 [Tool] '{item['resolved_name']}' {decision} (not executed)")
+                        item["executed"] = False
+                        yield {"type": "tool_call", "name": item["name"], "status": "denied"}
+                        item["result"] = {"ok": False, "status": decision, "error": f"User {decision} execution of {item['resolved_name']}."}
+                    else:
+                        yield {"type": "tool_call", "name": item["name"], "status": "executing"}
+                        try:
+                            item["result"] = await loop.run_in_executor(
+                                _TOOL_EXECUTOR,
+                                tool_registry.execute_validated_tool,
+                                item["resolved_name"],
+                                item["clean_args"],
+                            )
+                        except asyncio.CancelledError:
+                            tool_request_cancel()
+                            raise
+                        if tool_is_cancelled():
+                            return
+                        executed_ledger[item["call_sig"]] = copy.deepcopy(item["result"])
+                        yield {"type": "tool_call", "name": item["name"], "status": "completed"}
+
+                # Process results and append tool responses in original order
+                new_images = []
+                for item in batch_items:
+                    if item["status"] in ("duplicate", "validation_error"):
+                        current_messages.append({
+                            "role": "tool",
+                            "tool_call_id": item["call_id"],
+                            "name": item["name"],
+                            "content": json.dumps(item["response"])
+                        })
+                    else:
+                        if item.get("executed", True):
+                            turn_tools_executed += 1
+                        executed_any_tool = True
+                        result = item.get("result", {})
+                        resolved_name = item["resolved_name"]
+
+                        if resolved_name == "search_document" and isinstance(result, dict) and result.get("ok") and result.get("file_hash"):
+                            if hasattr(self, "state") and hasattr(self.state, "set_active_rag_doc"):
+                                self.state.set_active_rag_doc(result["file_hash"])
+
+                        if resolved_name == "search_tools" and isinstance(result, dict) and result.get("matched_packs"):
+                            from tools.tool_registry import CANONICAL_PACK_ORDER
+                            discovered = [p for p in result["matched_packs"] if p in CANONICAL_PACK_ORDER]
+                            if discovered:
+                                merged = set(active_packs) | set(discovered)
+                                if "fs_write" in merged:
+                                    merged.add("fs_read")
+                                active_packs = [p for p in CANONICAL_PACK_ORDER if p in merged]
+                                fresh_packs = list(dict.fromkeys(list(fresh_packs) + discovered))
+                                if not is_kobold:
+                                    active_tool_names = tool_registry.get_tools_for_packs(active_packs, tool_names)
+                                    tools = tool_registry.get_schemas(active_tool_names) if active_tool_names else tools
+
+                        if isinstance(result, dict) and "image_base64" in result:
+                            new_images.append((result.get("path", ""), result["image_base64"]))
+                            result = {k: v for k, v in result.items() if k != "image_base64"}
+
+                        if isinstance(result, dict) and isinstance(result.get("sources"), list):
+                            added_source = False
+                            for src in result["sources"]:
+                                if isinstance(src, dict) and src.get("url"):
+                                    src_url = str(src["url"]).strip()
+                                    if src_url and src_url not in seen_source_urls:
+                                        seen_source_urls.add(src_url)
+                                        web_sources.append({
+                                            "title": str(src.get("title") or src.get("domain") or src_url),
+                                            "url": src_url,
+                                            "domain": str(src.get("domain") or src_url),
+                                        })
+                                        added_source = True
+                            if added_source:
+                                yield {"type": "sources", "sources": list(web_sources)}
+
+                        projected = tool_registry.project_tool_output(
+                            resolved_name, result, count_tokens_fn=self.state.memory.count_tokens
+                        )
+                        current_messages.append({
+                            "role": "tool",
+                            "tool_call_id": item["call_id"],
+                            "name": item["name"],
+                            "content": json.dumps(projected)
+                        })
+
+                for img_path, img_b64 in new_images:
+                    current_messages.append({
+                        "role": "user",
+                        "content": [
+                            {"type": "text", "text": f"[Image loaded by read_file: {img_path}]"},
+                            {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{img_b64}"}}
+                        ]
+                    })
+
+                continue
             
-            for tc in tool_call_requests:
-                if isinstance(tc, dict):
-                    func = tc.get("function", {})
-                    if isinstance(func, dict):
-                        name = func.get("name", "unknown")
-                        args = func.get("arguments", {})
-                        if isinstance(args, str):
-                            try: args = json.loads(args)
-                            except: args = {}
+            if not has_error:
+                break
                             
-                        result = await asyncio.to_thread(tool_registry.execute_tool, name, args)
-                        messages.append({"role": "tool", "name": name, "content": json.dumps(result)})
+        self.state.record_turn_tool_activity(
+            active_packs, executed_any_tool, freshly_activated_packs=fresh_packs
+        )
+        err_msg = f"All fallback models failed. Last error: {last_error}" if last_error else "No viable model available."
+        yield {"type": "error", "error": err_msg}
+        yield {
+            "type": "done",
+            "latency": round(time.time() - start_time, 2),
+            "thread_name": None,
+            "scratchpad": None,
+            "has_tool_calls": False,
+            "model_id": resolved_model,
+            "display_name": display_name,
+            "prompt_type": routing_result.prompt_type,
+            "prompt_tokens": prompt_tokens_est,
+            "output_tokens": 0,
+            "total_tokens": prompt_tokens_est,
+        }

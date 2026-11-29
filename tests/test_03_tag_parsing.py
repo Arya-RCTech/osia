@@ -433,3 +433,52 @@ class TestTransportHistoryStripping:
         assert "Second thought" not in cleaned
         assert "Response part 1" in cleaned
         assert "Response part 2" in cleaned
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Unit: Gemma 4 Pipe-Syntax Tool Call Parsing & Stream Suppression
+# ─────────────────────────────────────────────────────────────────────────────
+
+class TestGemma4ToolCallParsing:
+    """Verifies that Gemma 4 pipe-delimited tool calls and prefix-stripped tool calls are recognized and stripped."""
+
+    def test_parse_screenshot_headless_tool_call(self):
+        from tools.tool_registry import tool_registry
+        raw = ':read_file{path:<|"|>/home/arya/Documents/Project_OSIA/osia v0/database/attachments/documents/doc_ba67a781_Unarrived Departures - Second Edition-4-17.pdf.md<|"|>}<tool_call|>'
+        calls = tool_registry.parse_gemma_tool_call(raw)
+        assert len(calls) == 1
+        assert calls[0]["function"]["name"] == "read_file"
+        assert calls[0]["function"]["arguments"]["path"] == "/home/arya/Documents/Project_OSIA/osia v0/database/attachments/documents/doc_ba67a781_Unarrived Departures - Second Edition-4-17.pdf.md"
+
+        stripped = tool_registry.strip_gemma_tool_calls(raw)
+        assert stripped == ""
+
+    def test_parse_gemma_with_lines_range(self):
+        from tools.tool_registry import tool_registry
+        raw = '<|tool_call>call:read_file{lines:[50,500],path:<|"|>/home/arya/doc_0f26c22d.md<|"|>}<tool_call|>'
+        calls = tool_registry.parse_gemma_tool_call(raw)
+        assert len(calls) == 1
+        assert calls[0]["function"]["name"] == "read_file"
+        args = calls[0]["function"]["arguments"]
+        assert args["lines"] == [50, 500]
+        assert args["path"] == "/home/arya/doc_0f26c22d.md"
+
+    def test_parse_find_files_multi_pipe(self):
+        from tools.tool_registry import tool_registry
+        raw = '<|tool_call|>call:find_files{pattern:<|"|>unarrived departures | ud<|"|>,root:<|"|>global<|"|>}<|tool_call|>'
+        calls = tool_registry.parse_gemma_tool_call(raw)
+        assert len(calls) == 1
+        assert calls[0]["function"]["name"] == "find_files"
+        assert calls[0]["function"]["arguments"]["pattern"] == "unarrived departures | ud"
+        assert calls[0]["function"]["arguments"]["root"] == "global"
+
+    def test_stream_processor_find_hidden_tag_index(self):
+        from stream_processor import StreamProcessor
+        raw = ':read_file{path:<|"|>/home/arya/test.md<|"|>}<tool_call|>'
+        idx = StreamProcessor._find_hidden_tag_index(raw)
+        assert idx == 0
+
+        raw_with_text = 'Reading the file: :read_file{path:<|"|>/home/arya/test.md<|"|>}<tool_call|>'
+        idx2 = StreamProcessor._find_hidden_tag_index(raw_with_text)
+        assert idx2 == len("Reading the file: ")
+

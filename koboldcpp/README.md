@@ -1,16 +1,5 @@
-## Put your .gguf files here which you want to try inside OSIA.
-- I used 2 models to test since Koboldcpp offers ports 5001 and 5002
-- Link to the models I tried (my code uses slightly different file names):
+# KoboldCpp Directory
 
-```bash
-hf download hf://unsloth/gemma-4-12b-it-GGUF/gemma-4-12b-it-UD-Q4_K_XL.gguf
-```
-alternatively, a slightly smaller better version is QAT release
+Place your local KoboldCpp binary (e.g. `koboldcpp-linux-x64-nocuda`) and `.gguf` model weights (chat LLMs + `harrier-oss-v1-0.6b.Q8_0.gguf`) in this directory.
 
-```bash
-hf download hf://unsloth/gemma-4-12B-it-qat-GGUF/gemma-4-12B-it-qat-UD-Q4_K_XL.gguf
-```
-
-```bash
-hf download hf://unsloth/Qwen3.5-4B-GGUF/Qwen3.5-4B-Q5_K_M.gguf
-```
+The `.jinja` files here are OSIA's prefix-stable chat templates for KV-cache reuse — keep them intact. See `../SETUP.md` for details.

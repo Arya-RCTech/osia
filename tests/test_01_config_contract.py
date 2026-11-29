@@ -13,6 +13,7 @@ import os
 import sys
 import json
 import time
+from typing import Any
 import pytest
 
 PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -63,7 +64,7 @@ class TestModelRegistryAccessors:
 
     def test_provider_for_returns_valid_provider(self, registry):
         """provider_for() must return one of the known provider strings."""
-        valid_providers = {"groq", "google", "koboldcpp", "ollama"}
+        valid_providers = {"groq", "google", "koboldcpp", "ollama", "nvidia"}
         for model_id in registry.all_models():
             provider = registry.provider_for(model_id)
             assert provider in valid_providers, \
@@ -111,20 +112,23 @@ class TestConfigConsistency:
             assert v1 == v2, f"{model_id}: supports_thinking returned {v1} then {v2}"
 
     def test_for_api_includes_all_models(self, registry):
-        """for_api() must return an entry for every model in all_models()."""
+        """for_api() must include 'auto' and every non-internal model in all_models()."""
+        hidden = {"Embedder", "gemini-3.5-flash-lite", "openai/gpt-oss-120b"}
         api_list = registry.for_api()
         api_ids = {entry["id"] for entry in api_list}
         all_ids = set(registry.all_models().keys())
-        assert api_ids == all_ids, \
-            f"for_api() missing models: {all_ids - api_ids}"
+        assert "auto" in api_ids, "for_api() must include virtual 'auto' entry"
+        assert (api_ids - {"auto"}) == (all_ids - hidden), \
+            f"for_api() mismatch: missing={all_ids - hidden - api_ids}, extra={api_ids - {'auto'} - all_ids}"
 
     def test_for_api_default_is_first(self, registry):
-        """The default chat model must be the first entry in for_api()."""
+        """The 'auto' virtual entry must be first and marked default, and default_chat_model must be listed."""
         api_list = registry.for_api()
         if api_list:
             assert api_list[0]["is_default"] is True, \
                 f"First model in for_api() is not marked as default: {api_list[0]}"
-            assert api_list[0]["id"] == registry.default_chat_model()
+            assert api_list[0]["id"] == "auto"
+            assert any(entry["id"] == registry.default_chat_model() for entry in api_list)
 
     def test_reload_idempotent(self, registry):
         """Calling reload() twice must produce identical state."""
@@ -156,11 +160,16 @@ class TestThinkingManagerGuard:
             if cfg.get("supports_thinking") is True:
                 continue
 
-            kwargs = {"temperature": 0.7, "max_output_tokens": 1024}
+            kwargs: dict[str, Any] = {"temperature": 0.7, "max_output_tokens": 1024}
             apply_thinking_config_gemini(model_id, kwargs, thinking=True)
-            assert "thinking_config" not in kwargs, \
-                f"{model_id}: non-thinking Google model got thinking_config injected!"
-            print(f"  ✓ {model_id} (google, no-think) — no thinking_config injected")
+            if "gemma-4" in model_id.lower():
+                tc = kwargs.get("thinking_config")
+                assert tc is not None and str(getattr(tc, "thinking_level", "")).endswith("MINIMAL"), \
+                    f"{model_id}: Gemma 4 non-thinking model should clamp thinking_level='MINIMAL', got {tc!r}"
+            else:
+                assert "thinking_config" not in kwargs, \
+                    f"{model_id}: non-thinking Google model got thinking_config injected!"
+            print(f"  ✓ {model_id} (google, no-think) — safe thinking_config guard")
 
     def test_groq_no_thinking_model_gets_no_reasoning(self, registry):
         """apply_thinking_config_groq must strip reasoning_effort for non-thinking models."""
@@ -186,7 +195,7 @@ class TestThinkingManagerGuard:
             if cfg.get("provider") != "groq" or not cfg.get("supports_thinking"):
                 continue
 
-            kwargs = {"temperature": 0.7}
+            kwargs: dict[str, Any] = {"temperature": 0.7}
             apply_thinking_config_groq(model_id, kwargs, thinking=True)
             assert "reasoning_effort" in kwargs, \
                 f"{model_id}: thinking Groq model didn't get reasoning_effort!"
@@ -202,7 +211,7 @@ class TestThinkingManagerGuard:
             if cfg.get("provider") != "koboldcpp" or not cfg.get("supports_thinking"):
                 continue
 
-            kwargs = {"temperature": 1.0}
+            kwargs: dict[str, Any] = {"temperature": 1.0}
             apply_thinking_config_koboldcpp(model_id, kwargs, thinking=True)
             assert "chat_template_kwargs" in kwargs, \
                 f"{model_id}: thinking koboldcpp model didn't get chat_template_kwargs!"
@@ -217,7 +226,7 @@ class TestThinkingManagerGuard:
             if cfg.get("provider") != "koboldcpp" or cfg.get("supports_thinking"):
                 continue
 
-            kwargs = {"temperature": 1.0}
+            kwargs: dict[str, Any] = {"temperature": 1.0}
             apply_thinking_config_koboldcpp(model_id, kwargs, thinking=True)
             assert "chat_template_kwargs" not in kwargs, \
                 f"{model_id}: non-thinking koboldcpp model got chat_template_kwargs!"

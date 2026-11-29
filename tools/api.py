@@ -23,11 +23,17 @@ def confirm_tool(req: ConfirmToolRequest):
     if req.action not in ["approve", "deny"]:
         raise HTTPException(status_code=400, detail="Action must be 'approve' or 'deny'.")
         
-    pending_tools[req.task_id]["status"] = req.action
+    entry = pending_tools[req.task_id]
+    entry["status"] = req.action
+    if "_event" in entry and hasattr(entry["_event"], "set"):
+        entry["_event"].set()
     
     return {"status": "ok", "task_id": req.task_id, "action": req.action}
 
 @router.get("/pending")
 def list_pending():
     """Returns all pending tool calls."""
-    return [{"task_id": k, **v} for k, v in pending_tools.items()]
+    return [
+        {k: v for k, v in entry.items() if k != "_event"}
+        for entry in pending_tools.values()
+    ]

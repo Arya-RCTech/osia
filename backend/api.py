@@ -8,7 +8,6 @@
 
 import os
 import sys
-import os
 
 # Add project root to sys.path so we can import 'tools' and other root modules
 PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -30,9 +29,10 @@ from contextlib import asynccontextmanager
 
 import uvicorn
 from dotenv import load_dotenv
-from fastapi import FastAPI, HTTPException, Query
+from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.concurrency import run_in_threadpool
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
 from context_engine import ContextEngine
@@ -67,13 +67,17 @@ os.environ["TRANSFORMERS_NO_ADVISORY_WARNINGS"] = "0"
 
 class ChatRequest(BaseModel):
     message: str = Field(..., min_length=1, description="The user message to send.")
-    model_id: str | None = Field(
-        default=None,
-        description="Optional model override (e.g. 'openai/gpt-oss-120b'). Uses engine default if omitted.",
+    model_id: str = Field(
+        default="auto",
+        description="Model override or 'auto' for intelligent routing.",
     )
     thinking: bool = Field(
         default=False,
         description="Whether to enable overthinking mode.",
+    )
+    images: list[str] | None = Field(
+        default=None,
+        description="Optional list of base64 encoded images.",
     )
 
 
@@ -97,11 +101,19 @@ class LoadPersonaRequest(BaseModel):
     )
 
 
+class PinMessageRequest(BaseModel):
+    message_id: int | None = Field(None, description="Message ID to pin, or null to unpin.")
+
+
+class PinDocumentRequest(BaseModel):
+    file_hash: str | None = Field(None, description="File hash or URL of document to pin, or null to unpin.")
+
+
 # --- Responses ---
 
 class ChatResponse(BaseModel):
     response: str
-    thread_id: int
+    thread_id: int | None
     latency: float | None = None
     thread_name: str | None = None
 
@@ -141,6 +153,7 @@ class ModelEntry(BaseModel):
     display_name: str
     provider: str
     supports_thinking: bool
+    multimodal: bool = False
     is_default: bool
 
 
@@ -160,6 +173,24 @@ async def lifespan(app: FastAPI):
     """
     global engine
     engine = ContextEngine()
+    
+    # Pre-load the in-process GGUF embedding model & tokenizers in a background thread
+    import threading
+    def _preload_embedder():
+        print("🧠 Preloading GGUF Embedder & tokenizers in background thread...")
+        engine.state.memory.preload()
+
+    def _preload_music_index():
+        try:
+            from tools.music_ops import ensure_library_indexed
+            res = ensure_library_indexed()
+            print(f"🎵 Music index ready: {res.get('indexed_tracks', 0)} tracks ({res.get('elapsed_ms', 0)} ms)")
+        except Exception as e:
+            print(f"⚠️ Music index preload skipped: {e}")
+
+    threading.Thread(target=_preload_embedder, daemon=True).start()
+    threading.Thread(target=_preload_music_index, daemon=True).start()
+    
     yield
     # Graceful cleanup
     if engine and hasattr(engine, "db") and engine.db:
@@ -192,8 +223,32 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
+@app.middleware("http")
+async def verify_token_middleware(request: Request, call_next):
+    # Allow CORS preflight requests
+    if request.method == "OPTIONS":
+        return await call_next(request)
+
+    shared_token = os.environ.get("OSIA_SHARED_TOKEN")
+    if shared_token:
+        client_host = request.client.host if request.client else ""
+        is_loopback = client_host in ("127.0.0.1", "localhost", "::1", "testclient")
+        if not is_loopback:
+            token = request.headers.get("x-osia-token") or request.headers.get("X-OSIA-Token")
+            if token != shared_token:
+                return JSONResponse(
+                    status_code=401,
+                    content={"detail": "Unauthorized: Invalid or missing X-OSIA-Token header"},
+                )
+    return await call_next(request)
+
+from fastapi.staticfiles import StaticFiles
 from tools.api import router as tools_router
 app.include_router(tools_router)
+
+attachments_dir = Path(__file__).parent.parent / "database" / "attachments"
+attachments_dir.mkdir(parents=True, exist_ok=True)
+app.mount("/attachments", StaticFiles(directory=str(attachments_dir)), name="attachments")
 
 
 def _require_engine() -> ContextEngine:
@@ -210,6 +265,14 @@ def _require_engine() -> ContextEngine:
 
 # ── Chat (heavy path — uses threadpool) ──────────────────────────────────────
 
+import base64
+import uuid
+import io
+from PIL import Image
+import sqlite3
+
+# Removed synchronous process_and_save_images, handled in separate upload endpoint now
+
 @app.post("/api/v1/chat", response_model=ChatResponse)
 async def chat(req: ChatRequest):
     """Send a message and receive the AI response.
@@ -219,8 +282,9 @@ async def chat(req: ChatRequest):
     ``run_in_threadpool`` to keep the ASGI event loop responsive.
     """
     eng = _require_engine()
+    
     response_text, stats = await run_in_threadpool(
-        eng.chat, req.message, req.model_id, req.thinking
+        eng.chat, req.message, req.model_id, req.thinking, req.images
     )
     latency: float | None = None
     thread_name: str | None = None
@@ -233,7 +297,7 @@ async def chat(req: ChatRequest):
             thread_name = raw_name
 
     return ChatResponse(
-        response=response_text,
+        response=response_text or "",
         thread_id=eng.current_thread_id,
         latency=latency,
         thread_name=thread_name,
@@ -251,6 +315,25 @@ from fastapi.responses import StreamingResponse
 # ContextEngine has mutable shared state (active_session, scratchpad, …)
 # and is NOT thread-safe — concurrent access causes state corruption.
 _chat_lock = asyncio.Lock()
+_active_stream_task: asyncio.Task | None = None
+
+
+@app.post("/api/v1/chat/cancel")
+async def cancel_chat():
+    """Immediately cancel active generation, running tools, and pending confirmations."""
+    global _active_stream_task
+    from tools.tool_cancel import request_cancel
+    from tools.safety_gate import cancel_all_pending
+
+    request_cancel()
+    cancel_all_pending()
+
+    task = _active_stream_task
+    if task is not None and not task.done():
+        task.cancel()
+    print("🛑 [api.py] Active generation & tools cancelled by user.")
+    return {"status": "cancelled"}
+
 
 @app.post("/api/v1/chat/stream")
 async def chat_stream(req: ChatRequest):
@@ -264,38 +347,285 @@ async def chat_stream(req: ChatRequest):
     eng = _require_engine()
 
     async def event_generator():
+        global _active_stream_task
+        import time
+        from tools.tool_cancel import reset_cancel, request_cancel
+        from tools.safety_gate import cancel_all_pending
+
+        t_api_start = time.perf_counter()
         try:
             async with _chat_lock:
-                async for chunk in eng.chat_stream(req.message, req.model_id, req.thinking):
-                    yield f"data: {json.dumps(chunk)}\n\n"
+                reset_cancel()
+                cur_task = asyncio.current_task()
+                _active_stream_task = cur_task
+                try:
+                    print(f"⏱️ [api.py] Acquired _chat_lock at: {time.perf_counter() - t_api_start:.3f}s")
+                    from hardware_monitor import hardware_monitor
+                    t_turn_start = time.perf_counter()
+                    ttft_recorded = False
+                    async for chunk in eng.chat_stream(req.message, req.model_id, req.thinking, req.images):
+                        if not ttft_recorded and isinstance(chunk, dict) and chunk.get("type") == "chunk" and chunk.get("content"):
+                            hardware_monitor.record_ttft((time.perf_counter() - t_turn_start) * 1000.0)
+                            ttft_recorded = True
+                        yield f"data: {json.dumps(chunk)}\n\n"
+                finally:
+                    if _active_stream_task is cur_task:
+                        _active_stream_task = None
         except asyncio.CancelledError:
-            print("⚠️ Client stream dropped (Caught in API). Bubbling cancellation to ContextEngine...")
+            request_cancel()
+            cancel_all_pending()
+            print("⚠️ Client stream dropped / cancelled (Caught in API). Aborted active tools & released _chat_lock.")
             raise
-        finally:
-            import ctypes
-            try:
-                ctypes.CDLL("libc.so.6").malloc_trim(0)
-            except Exception:
-                pass
 
+    from fastapi.responses import StreamingResponse
     return StreamingResponse(event_generator(), media_type="text/event-stream")
+
+
+# ── Attachment Validation ────────────────────────────────────────────────────
+
+class ValidateAttachmentRequest(BaseModel):
+    model_id: str = Field(..., description="Model ID to validate against.")
+    attachment_token_count: int = Field(..., ge=0, description="Estimated token count of attachments.")
+    user_prompt_tokens: int = Field(default=100, ge=0, description="Estimated token count of user prompt.")
+
+@app.post("/api/v1/attachments/validate")
+def validate_attachment(req: ValidateAttachmentRequest):
+    """Validate whether attachments fit the selected model's context window.
+    
+    Frontend calls this before sending a message with large attachments
+    to prevent context window overflow errors.
+    """
+    from context_trimmer import context_trimmer
+    ok, warning = context_trimmer.validate_request(
+        req.model_id, req.user_prompt_tokens, req.attachment_token_count
+    )
+    return {"ok": ok, "warning": warning}
+
+from fastapi import UploadFile, File, Form
+import json
+@app.post("/api/v1/attachments/upload")
+async def upload_attachment(file: UploadFile = File(...), thread_id: int = Form(...)):
+    import base64
+    import io
+    import uuid
+    import sqlite3
+    from PIL import Image
+    try:
+        content = await file.read()
+        img = Image.open(io.BytesIO(content))
+        if img.mode in ("RGBA", "P"): 
+            img = img.convert("RGB")
+        img.thumbnail((1024, 1024))
+        
+        db_path = Path(__file__).parent.parent / "database" / "osia_ledger.db"
+        attachments_dir = Path(__file__).parent.parent / "database" / "attachments"
+        attachments_dir.mkdir(parents=True, exist_ok=True)
+        
+        filename = f"img_{uuid.uuid4().hex[:8]}.jpg"
+        filepath = attachments_dir / filename
+        img.save(filepath, format="JPEG", quality=85)
+        
+        # Also return base64 for frontend use or backend use later
+        buffer = io.BytesIO()
+        img.save(buffer, format="JPEG", quality=85)
+        b64_str = base64.b64encode(buffer.getvalue()).decode("utf-8")
+        
+        server_url = f"/attachments/{filename}"
+        
+        conn = sqlite3.connect(db_path)
+        conn.execute(
+            "INSERT INTO documents (category, location, summary, context_prompt, linked_domain) VALUES (?, ?, ?, ?, ?)",
+            ("image", str(filepath), "User uploaded image", f"Attached to thread {thread_id}", None)
+        )
+        conn.commit()
+        conn.close()
+        
+        return {"url": server_url, "base64": b64_str, "approx_tokens": 560, "extension": "jpg"}
+    except Exception as e:
+        print(f"Failed to process image: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
+
+@app.post("/api/v1/attachments/upload_file")
+async def upload_file_attachment(
+    file: UploadFile = File(...), 
+    thread_id: int = Form(...),
+    privacy_mode: bool = Form(True)
+):
+    import io
+    import uuid
+    import sqlite3
+    from document_engine import document_engine
+    
+    try:
+        content_bytes = await file.read()
+        filename_str = file.filename or "file"
+        ext = filename_str.split('.')[-1].lower() if '.' in filename_str else ""
+        
+        # Check allowed extensions
+        config_path = Path(__file__).parent.parent / "config" / "extensions.json"
+        if config_path.exists():
+            with open(config_path, "r", encoding="utf-8") as f:
+                allowed_extensions = json.load(f).get("allowed_extensions", [])
+            if ext not in allowed_extensions:
+                raise HTTPException(status_code=400, detail=f"File extension '.{ext}' is not allowed.")
+                
+        # 1. Compute SHA-256 hash for content-based deduplication
+        file_hash = document_engine.compute_sha256(content_bytes)
+        
+        eng = _require_engine()
+        cached_doc = eng.state.db.get_document_by_hash(file_hash)
+        
+        if cached_doc and cached_doc.get("location"):
+            cached_path = Path(cached_doc["location"])
+            if cached_path.exists():
+                print(f"⚡ [Deduplication] Cache HIT for {filename_str} (hash: {file_hash[:10]}). Reusing {cached_path.name}")
+                server_url = f"/attachments/documents/{cached_path.name}"
+                cached_tokens = cached_doc.get("approx_tokens", 500) or 500
+                if cached_tokens <= 2500:
+                    doc_tier = "small"
+                elif cached_tokens > 16000:
+                    doc_tier = "large"
+                else:
+                    doc_tier = "medium"
+
+                is_indexed = bool(cached_doc.get("is_indexed"))
+                doc_map = cached_doc.get("doc_map")
+
+                # If doc_tier in ("medium", "large") and not cached_doc.get("is_indexed"):
+                # Index it using the cached markdown file on disk!
+                if doc_tier in ("medium", "large") and not is_indexed:
+                    try:
+                        with open(cached_path, "r", encoding="utf-8") as f:
+                            cached_md = f.read()
+                        index_res = document_engine.index_document(file_hash, cached_md, filename_str)
+                        is_indexed = True
+                        doc_map = index_res.get("doc_map")
+                    except Exception as e:
+                        print(f"⚠️ Failed to index cached document on upload: {e}")
+
+                return {
+                    "url": server_url,
+                    "approx_tokens": cached_tokens,
+                    "filename": file.filename,
+                    "extension": ext,
+                    "cached": True,
+                    "parser_tier": cached_doc.get("parser_tier", "cached"),
+                    "file_hash": file_hash,
+                    "doc_tier": doc_tier,
+                    "is_indexed": is_indexed,
+                    "doc_map": doc_map
+                }
+        
+        # 2. Cache MISS: Run multi-tier conversion pipeline
+        doc_result = document_engine.process_document(
+            content_bytes=content_bytes,
+            filename=filename_str,
+            ext=ext,
+            privacy_mode=privacy_mode
+        )
+        
+        # 3. Auto-unpin pinned doc if doc_result.approx_tokens > 5000
+        if doc_result.approx_tokens > 5000:
+            eng.state.db.set_pinned_document(thread_id, None)
+
+        # Determine doc_tier
+        if doc_result.approx_tokens <= 2500:
+            doc_tier = "small"
+            is_indexed = False
+            doc_map = None
+        elif doc_result.approx_tokens > 16000:
+            doc_tier = "large"
+            index_res = document_engine.index_document(file_hash, doc_result.markdown, filename_str)
+            is_indexed = True
+            doc_map = index_res.get("doc_map")
+        else:
+            doc_tier = "medium"
+            index_res = document_engine.index_document(file_hash, doc_result.markdown, filename_str)
+            is_indexed = True
+            doc_map = index_res.get("doc_map")
+            
+        # 4. Save converted markdown to disk
+        attachments_dir = Path(__file__).parent.parent / "database" / "attachments" / "documents"
+        attachments_dir.mkdir(parents=True, exist_ok=True)
+        
+        clean_name = "".join(c for c in filename_str if c.isalnum() or c in "._- ")
+        saved_filename = f"doc_{file_hash[:8]}_{clean_name}.md"
+        filepath = attachments_dir / saved_filename
+        
+        with open(filepath, "w", encoding="utf-8") as f:
+            f.write(doc_result.markdown)
+            
+        server_url = f"/attachments/documents/{saved_filename}"
+        
+        # 5. Register in SQLite documents table
+        eng.state.db.save_document(
+            category="document",
+            location=str(filepath),
+            summary=doc_result.summary,
+            context_prompt=f"Attached to thread {thread_id}",
+            linked_domain=None,
+            file_hash=file_hash,
+            approx_tokens=doc_result.approx_tokens,
+            excerpt=doc_result.excerpt,
+            parser_tier=doc_result.parser_tier,
+            original_filename=filename_str,
+            is_indexed=1 if is_indexed else 0,
+            doc_map=doc_map
+        )
+        
+        return {
+            "url": server_url,
+            "approx_tokens": doc_result.approx_tokens,
+            "filename": file.filename,
+            "extension": ext,
+            "cached": False,
+            "parser_tier": doc_result.parser_tier,
+            "file_hash": file_hash,
+            "doc_tier": doc_tier,
+            "is_indexed": is_indexed,
+            "doc_map": doc_map
+        }
+    except HTTPException:
+        raise
+    except Exception as e:
+        print(f"Failed to process file: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
 
 
 # ── Threads ──────────────────────────────────────────────────────────────────
 
 @app.post("/api/v1/preload")
 def preload_models():
-    """Endpoint for the UI to proactively trigger heavy model loading."""
+    """Endpoint for the UI to proactively trigger heavy model loading (idempotent)."""
     eng = _require_engine()
-    eng.state.memory.preload()
-    return {"status": "preloading_started"}
+    started = eng.state.memory.preload()
+    return {"status": "preloading_started" if started else "already_preloaded"}
 
 @app.get("/api/v1/threads")
 def list_threads():
-    """Return all threads as a list of ``{id, name}`` objects."""
+    """Return all threads ordered by most recent activity."""
     eng = _require_engine()
-    rows = eng.get_threads()  # [(id, name, created_at), ...]
-    return [{"id": row[0], "name": row[1], "created_at": row[2]} for row in rows]
+    rows = eng.get_threads()  # [(id, name, created_at, uuid, last_active_at), ...]
+    return [
+        {
+            "id": row[0],
+            "name": row[1],
+            "created_at": row[2],
+            "uuid": row[3] if len(row) > 3 else None,
+            "last_active_at": row[4] if len(row) > 4 else row[2],
+        }
+        for row in rows
+    ]
+
+
+@app.get("/api/v1/threads/search")
+def search_threads(
+    q: str = Query(..., min_length=1),
+    recent_limit: int = Query(10, ge=1, le=50),
+):
+    """Search threads by title and recent message content."""
+    eng = _require_engine()
+    return eng.state.db.search_threads(q, recent_limit=recent_limit)
 
 
 @app.post("/api/v1/threads/create", response_model=CreateThreadResponse)
@@ -338,6 +668,106 @@ def delete_thread(thread_id: int):
     if not success:
         raise HTTPException(status_code=400, detail="Cannot delete thread (it may be active or not found).")
     return {"deleted": True, "thread_id": thread_id}
+
+
+@app.get("/api/v1/threads/{thread_id}/pins")
+def get_thread_pins(thread_id: int):
+    """Fetch current pinned message ID and pinned document hash for a thread."""
+    eng = _require_engine()
+    pins = eng.state.db.get_thread_pins(thread_id)
+    return {
+        "thread_id": thread_id,
+        "pinned_doc_hash": pins.get("pinned_doc_hash"),
+        "pinned_message_id": pins.get("pinned_message_id"),
+    }
+
+
+@app.post("/api/v1/threads/{thread_id}/pin_message")
+def pin_message(thread_id: int, req: PinMessageRequest):
+    """Pin or unpin a specific message to context memory (Max 5,000 tokens)."""
+    eng = _require_engine()
+    if req.message_id is None:
+        eng.state.db.set_pinned_message(thread_id, None)
+        return {"thread_id": thread_id, "pinned_message_id": None, "status": "unpinned"}
+
+    msg = eng.state.db.get_message_by_id(req.message_id)
+    if not msg:
+        raise HTTPException(status_code=404, detail="Message not found.")
+
+    token_count = eng.state.memory.count_tokens(msg.get("content", ""))
+    if token_count > 5000:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Cannot pin message: size exceeds 5,000 tokens limit ({token_count} tokens)."
+        )
+
+    eng.state.db.set_pinned_message(thread_id, req.message_id)
+    return {"thread_id": thread_id, "pinned_message_id": req.message_id, "status": "pinned"}
+
+
+@app.post("/api/v1/threads/{thread_id}/pin_document")
+def pin_document(thread_id: int, req: PinDocumentRequest):
+    """Pin or unpin a document to context memory (Max 5,000 tokens)."""
+    eng = _require_engine()
+    if not req.file_hash:
+        eng.state.db.set_pinned_document(thread_id, None)
+        return {"thread_id": thread_id, "pinned_doc_hash": None, "status": "unpinned"}
+
+    # Look up by hash or location
+    doc = eng.state.db.get_document_by_hash(req.file_hash)
+    if not doc:
+        doc = eng.state.db.get_document_by_location(req.file_hash)
+
+    if not doc:
+        raise HTTPException(status_code=404, detail="Document not found.")
+
+    token_count = doc.get("approx_tokens") or 0
+    if token_count == 0 and doc.get("location"):
+        from pathlib import Path
+        p = Path(doc["location"])
+        if p.exists():
+            token_count = eng.state.memory.count_tokens(p.read_text(encoding="utf-8"))
+
+    if token_count > 5000:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Cannot pin document: size exceeds 5,000 tokens limit ({token_count} tokens)."
+        )
+
+    target_hash = doc.get("file_hash") or req.file_hash
+    eng.state.db.set_pinned_document(thread_id, target_hash)
+    return {"thread_id": thread_id, "pinned_doc_hash": target_hash, "status": "pinned"}
+
+
+# ── Sync Endpoints (Phone <-> PC) ──────────────────────────────────────────
+
+class SyncPushRequest(BaseModel):
+    threads: list[dict] = Field(default_factory=list)
+    messages: list[dict] = Field(default_factory=list)
+    documents: list[dict] = Field(default_factory=list)
+    device_timestamp: str = Field(default="")
+
+@app.get("/api/v1/sync/pull")
+def sync_pull(since_timestamp: str | None = Query(None, description="Fetch records updated since this ISO timestamp.")):
+    """Pull unsynced threads, chat history turns, and document records to the phone."""
+    eng = _require_engine()
+    db = eng.state.db if hasattr(eng, "state") and hasattr(eng.state, "db") else getattr(eng, "db", None)
+    if not db:
+        raise HTTPException(status_code=500, detail="Database manager not initialized.")
+    payload = db.get_sync_payload(since_timestamp=since_timestamp)
+    return payload
+
+@app.post("/api/v1/sync/push")
+async def sync_push(req: SyncPushRequest):
+    """Push unsynced records from the phone to PC, triggering background embedding."""
+    eng = _require_engine()
+    db = eng.state.db if hasattr(eng, "state") and hasattr(eng.state, "db") else getattr(eng, "db", None)
+    memory = eng.state.memory if hasattr(eng, "state") and hasattr(eng.state, "memory") else None
+    if not db:
+        raise HTTPException(status_code=500, detail="Database manager not initialized.")
+    payload = req.model_dump()
+    applied = await run_in_threadpool(db.apply_sync_payload, payload, memory_engine=memory)
+    return {"status": "ok", "applied": applied}
 
 
 # ── History ──────────────────────────────────────────────────────────────────
@@ -446,18 +876,46 @@ def health():
     )
 
 
+# ── System Hardware Metrics ──────────────────────────────────────────────────
+
+@app.get("/api/v1/system/metrics")
+def system_metrics():
+    """Live CPU, RAM, GPU (util, VRAM, hotspot temp), and rolling mean TTFT."""
+    from hardware_monitor import hardware_monitor
+    return hardware_monitor.snapshot()
+
+
 # ── Shutdown ─────────────────────────────────────────────────────────────────
 
 @app.post("/api/v1/shutdown")
 def shutdown_server():
-    """Gracefully terminate the FastAPI / Uvicorn server."""
+    """Gracefully terminate the FastAPI / Uvicorn server (with hard-exit fallback)."""
     import signal
     import threading
     import time
+    import kobold_manager
+    from tools.tool_cancel import request_cancel
+    from tools.safety_gate import cancel_all_pending
+
+    # Immediately abort any running tools & pending confirmations
+    try:
+        request_cancel()
+        cancel_all_pending()
+    except Exception as e:
+        print(f"⚠️ Error cancelling active tools during shutdown: {e}")
+
+    # Synchronously force kill models before responding
+    try:
+        kobold_manager.shutdown_all()
+    except Exception as e:
+        print(f"⚠️ Error in pre-shutdown kill: {e}")
 
     def _do_shutdown():
-        time.sleep(0.3)
+        time.sleep(0.1)
         os.kill(os.getpid(), signal.SIGTERM)
+        # Fallback if open SSE sockets or worker threads block Uvicorn's SIGTERM exit
+        time.sleep(1.5)
+        os._exit(0)
 
     threading.Thread(target=_do_shutdown, daemon=True).start()
     return {"status": "shutting_down"}
@@ -468,4 +926,75 @@ def shutdown_server():
 # ---------------------------------------------------------------------------
 
 if __name__ == "__main__":
+    import datetime
+    import logging
+    import threading
+
+    class _TeeConsoleStream:
+        """Tees stdout/stderr to a timestamped log file without altering console output."""
+
+        def __init__(self, orig_stream, log_file, lock: threading.Lock, prefix: str = ""):
+            self._orig = orig_stream
+            self._log = log_file
+            self._lock = lock
+            self._prefix = prefix
+            self._at_line_start = True
+
+        def write(self, data: str) -> int:
+            if not data:
+                return 0
+            written = self._orig.write(data)
+            try:
+                ts = datetime.datetime.now().strftime("%H:%M:%S.%f")[:-3]
+                with self._lock:
+                    for part in data.splitlines(keepends=True):
+                        if self._at_line_start:
+                            self._log.write(f"[{ts}]{self._prefix} ")
+                        self._log.write(part)
+                        self._at_line_start = part.endswith(("\n", "\r"))
+                    self._log.flush()
+            except Exception:
+                pass
+            return written if isinstance(written, int) else len(data)
+
+        def flush(self) -> None:
+            self._orig.flush()
+            try:
+                with self._lock:
+                    self._log.flush()
+            except Exception:
+                pass
+
+        def isatty(self) -> bool:
+            return self._orig.isatty()
+
+        def fileno(self) -> int:
+            return self._orig.fileno()
+
+        def __getattr__(self, name: str):
+            return getattr(self._orig, name)
+
+    dump_path = Path(__file__).parent / "osia_console_dump.log"
+    try:
+        # Rotate if > 10 MB so the dump stays manageable across long test sessions
+        if dump_path.exists() and dump_path.stat().st_size > 10 * 1024 * 1024:
+            prev_path = dump_path.with_suffix(".log.prev")
+            dump_path.replace(prev_path)
+        _dump_fp = open(dump_path, "a", encoding="utf-8", errors="replace", buffering=1)
+        _dump_fp.write(
+            f"\n==================== OSIA Session Start: {datetime.datetime.now().isoformat(timespec='seconds')} ====================\n"
+        )
+        _dump_lock = threading.Lock()
+        sys.stdout = _TeeConsoleStream(sys.stdout, _dump_fp, _dump_lock)
+        sys.stderr = _TeeConsoleStream(sys.stderr, _dump_fp, _dump_lock, prefix=" [ERR]")
+        print(f"📝 Console dump logging enabled -> {dump_path}")
+    except Exception as exc:
+        print(f"⚠️ Failed to initialize console dump log ({dump_path}): {exc}")
+
+    class EndpointFilter(logging.Filter):
+        def filter(self, record: logging.LogRecord) -> bool:
+            # Uvicorn access log args are (client_addr, method, path, http_version, status_code)
+            return not (isinstance(record.args, tuple) and len(record.args) >= 3 and record.args[2] == "/api/v1/health")
+    
+    logging.getLogger("uvicorn.access").addFilter(EndpointFilter())
     uvicorn.run(app, host="127.0.0.1", port=8000, reload=False)
