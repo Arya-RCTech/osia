@@ -81,7 +81,28 @@ All 10 benchmark plots live in [`benchmarks/Graphs/`](benchmarks/Graphs/), and f
 - **`benchmarks/`** — Reproducible BEIR & LongMemEval\_S evaluation harnesses + generated charts (`Graphs/`).
 - **`tests/`** — Isolated `pytest` suite covering config contracts, DB/thread lifecycle, encrypted vault, memory RAG, document pipeline, web/music packs, tool safety, KV cache guards, and streaming.
 
-See [`SETUP.md`](SETUP.md) for installation, model setup, and running `./launch_osia.sh` (Linux) or `launch_osia.bat` (Windows).
+See [`SETUP.md`](SETUP.md) for full installation, model setup, and launcher instructions.
+
+---
+
+## Getting Started (Quick Start — Windows & Linux)
+
+No Flutter SDK is required on Windows if you use the prebuilt UI release pack — all Python backend & tool files stay native and editable:
+
+1. **Clone & install Python backend:**
+   ```powershell
+   git clone https://github.com/Arya-RCTech/osia.git
+   cd osia
+   python -m venv venv
+   .\venv\Scripts\Activate.ps1        # Linux: source venv/bin/activate
+   pip install -r requirements.txt
+   ```
+2. **Add the Desktop UI:** Download `osia_flutter_windows_x64.zip` from **Releases** and extract it into `osia/release/` (so `release/osia_flutter.exe` exists), or build from source with `flutter build windows --release`.
+3. **Add `llama-server`:**
+   - **NVIDIA CUDA (e.g., RTX 4050/4070):** Extract the Windows CUDA build from [`ggml-org/llama.cpp` Releases](https://github.com/ggml-org/llama.cpp/releases) into `llama_server/`.
+   - **AMD ROCm (RX 6000/7000):** Extract the `gfx103X`/`gfx110X` build from [`lemonade-sdk/llamacpp-rocm` Releases](https://github.com/lemonade-sdk/llamacpp-rocm/releases) into `llama_rocm/`.
+4. **Add GGUF weights to `llm_models/`:** Download `harrier-oss-v1-0.6b.Q8_0.gguf` (required local embedder) and your chosen chat GGUF(s) — see [`llm_models/README.md`](llm_models/README.md) for links & 6 GB / 12 GB VRAM options. Missing local models are automatically hidden from the UI dropdown.
+5. **Launch & configure:** Run `launch_osia.bat` / `.\launch_osia.ps1` (or `./launch_osia.sh` on Linux), then open **Settings** in the app to add optional cloud API keys (stored encrypted in `database/secrets.vault`) and set your user profile.
 
 ---
 

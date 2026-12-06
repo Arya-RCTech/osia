@@ -187,14 +187,56 @@ class ModelRegistry:
                 return group_name, members
         return None, [model_id]
 
-    def for_api(self) -> list[dict]:
+    def resolve_models_dir(self) -> Path:
+        """Resolve the local GGUF models directory (honors OSIA_MODELS_DIR; prefers llm_models/)."""
+        env_dir = os.environ.get("OSIA_MODELS_DIR", "").strip()
+        if env_dir:
+            return Path(env_dir).expanduser().resolve()
+
+        project_root = self._path.resolve().parent.parent
+        for cand in (
+            project_root / "llm_models",
+            project_root.parent / "llm_models",
+            project_root / "koboldcpp",
+            project_root.parent / "koboldcpp",
+        ):
+            if cand.exists():
+                return cand
+        return project_root / "llm_models"
+
+    def is_local_model_available(
+        self,
+        model_id: str,
+        cfg: dict | None = None,
+        models_dir: Path | None = None,
+    ) -> bool:
+        """Return True if a model is cloud-backed or its local GGUF file exists on disk."""
+        model_cfg = cfg if cfg is not None else self.get(model_id)
+        if not model_cfg:
+            return False
+        if model_cfg.get("provider") not in ("llama_server", "koboldcpp"):
+            return True
+        gguf = str(model_cfg.get("gguf_filename") or "").strip()
+        if not gguf:
+            return False
+        target_dir = models_dir if models_dir is not None else self.resolve_models_dir()
+        return (target_dir / gguf).is_file()
+
+    def for_api(
+        self,
+        include_missing_local: bool = False,
+        models_dir: Path | None = None,
+    ) -> list[dict]:
         """
         Return a JSON-serialisable list suitable for the /api/v1/models endpoint.
         Order: Auto -> Gemma 4 12B (QAT) -> Gemini 3.8 Flash -> Qwen 3.8 local -> Gemma -> Qwen cloud -> Nvidia.
         Internal models (Embedder, summariser, gpt-oss) are hidden.
+        By default (include_missing_local=False), local llama_server/koboldcpp models whose
+        GGUF file is not present on disk are omitted so the UI dropdown never lists broken entries.
         """
         models_dict = self.all_models()
         hidden = {"Embedder", "Unlimited-OCR", "gemini-3.5-flash-lite", "openai/gpt-oss-120b"}
+        resolved_dir = models_dir if models_dir is not None else self.resolve_models_dir()
 
         # Auto entry first
         result = [{
@@ -226,6 +268,8 @@ class ModelRegistry:
             if model_id in hidden or model_id not in models_dict:
                 continue
             cfg = models_dict[model_id]
+            if not include_missing_local and not self.is_local_model_available(model_id, cfg, resolved_dir):
+                continue
             result.append({
                 "id": model_id,
                 "display_name": cfg.get("display_name", model_id),
@@ -238,6 +282,8 @@ class ModelRegistry:
         # Any remaining models not in ordered_ids (future-proofing)
         for model_id, cfg in models_dict.items():
             if model_id in hidden or model_id in ordered_ids:
+                continue
+            if not include_missing_local and not self.is_local_model_available(model_id, cfg, resolved_dir):
                 continue
             result.append({
                 "id": model_id,

@@ -6,6 +6,7 @@ httpx>=0.28.0
 requests>=2.32.0
 python-dotenv>=1.0.1
 python-multipart>=0.0.18
+cryptography>=43.0.0
 
 # Memory, Vector Store, Local Embeddings & Reranking
 chromadb>=1.0.0

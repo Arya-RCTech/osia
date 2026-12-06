@@ -40,7 +40,40 @@ _SLOT_IO_LOCK = threading.Lock()
 # Track which (thread_id, model_id) currently resides in slot 0 per port
 _ACTIVE_SLOT_BY_PORT: dict[int, tuple[int, str]] = {}
 
+# Cache whether a given llama-server binary supports `--load-mode` (e.g., DirectIO `dio`)
+_LOAD_MODE_SUPPORT_CACHE: dict[str, bool] = {}
+
 _DEFAULT_SLOT_CACHE_MAX_GB = 2.0
+
+
+def _supports_load_mode(executable: Path) -> bool:
+    """Return True if the llama-server binary supports `--load-mode` (cached per path).
+
+    Older upstream CUDA/Vulkan llama.cpp builds may lack `--load-mode dio`.
+    Probing `--help` once prevents startup crashes on those builds while keeping
+    DirectIO enabled on ROCm and recent mainline llama.cpp builds.
+    """
+    key = str(executable)
+    if key in _LOAD_MODE_SUPPORT_CACHE:
+        return _LOAD_MODE_SUPPORT_CACHE[key]
+    if not executable.is_file():
+        return True
+    try:
+        kwargs: dict[str, Any] = {
+            "capture_output": True,
+            "text": True,
+            "timeout": 5,
+            "errors": "replace",
+        }
+        if sys.platform == "win32":
+            kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+        res = subprocess.run([str(executable), "--help"], **kwargs)
+        combined = (res.stdout or "") + "\n" + (res.stderr or "")
+        supported = "--load-mode" in combined
+    except Exception:
+        supported = False
+    _LOAD_MODE_SUPPORT_CACHE[key] = supported
+    return supported
 
 
 def resolve_models_dir() -> Path:
@@ -152,8 +185,11 @@ def build_llama_server_cmd(
             "--host", str(cfg.get("host", "127.0.0.1")),
             "--port", str(port),
         ]
-        if plat == "win32":
-            cmd.extend(["--load-mode", "dio"])
+        load_mode_cfg = cfg.get("load_mode")
+        if load_mode_cfg not in (False, "none", "off"):
+            desired_mode = str(load_mode_cfg) if load_mode_cfg else ("dio" if plat == "win32" else "")
+            if desired_mode and _supports_load_mode(executable):
+                cmd.extend(["--load-mode", desired_mode])
         return cmd
 
     target_layers = 99 if (gpulayers is None or int(gpulayers) >= 50) else int(gpulayers)
@@ -185,10 +221,12 @@ def build_llama_server_cmd(
         cmd.extend(["-ctk", str(quantkv), "-ctv", str(quantkv)])
 
     # DirectIO streams GGUF weights from NVMe straight into VRAM without bloating 16 GB Windows RAM
-    if plat == "win32":
-        cmd.extend(["--load-mode", str(cfg.get("load_mode", "dio"))])
-    elif cfg.get("load_mode"):
-        cmd.extend(["--load-mode", str(cfg["load_mode"])])
+    # Guarded via --help probe so older upstream CUDA/Vulkan builds without --load-mode don't fail
+    load_mode_cfg = cfg.get("load_mode")
+    if load_mode_cfg not in (False, "none", "off"):
+        desired_mode = str(load_mode_cfg) if load_mode_cfg else ("dio" if plat == "win32" else "")
+        if desired_mode and _supports_load_mode(executable):
+            cmd.extend(["--load-mode", desired_mode])
 
     if "--noshift" in extra_raw or "--no-context-shift" in extra_raw:
         cmd.append("--no-context-shift")
@@ -375,7 +413,7 @@ def ensure_model_running(model_id: str) -> bool:
         executable = resolve_llama_server_executable()
         model_path = models_dir / gguf
         if executable is None or not executable.exists():
-            print(f"⚠️ [llama_server] llama-server executable not found (checked llama_rocm/ and {models_dir})")
+            print(f"⚠️ [llama_server] llama-server executable not found (checked llama_rocm/, llama_server/, {models_dir}, and PATH)")
             return False
         if not model_path.exists():
             print(f"⚠️ [llama_server] Model file not found: {model_path}")

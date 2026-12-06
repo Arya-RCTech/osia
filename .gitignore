@@ -35,6 +35,7 @@ llm_models/*
 backend/*_embeddings_cache.json
 backend/seed_embeddings_cache.json
 llama_rocm/
+llama_server/
 
 # Benchmarks: keep scripts & Graphs/, ignore raw datasets/results/caches
 benchmarks/results/

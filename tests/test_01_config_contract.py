@@ -112,18 +112,36 @@ class TestConfigConsistency:
             assert v1 == v2, f"{model_id}: supports_thinking returned {v1} then {v2}"
 
     def test_for_api_includes_all_models(self, registry):
-        """for_api() must include 'auto' and every non-internal model in all_models()."""
+        """for_api(include_missing_local=True) must include 'auto' and every non-internal model."""
         hidden = {"Embedder", "Unlimited-OCR", "gemini-3.5-flash-lite", "openai/gpt-oss-120b"}
-        api_list = registry.for_api()
+        api_list = registry.for_api(include_missing_local=True)
         api_ids = {entry["id"] for entry in api_list}
         all_ids = set(registry.all_models().keys())
         assert "auto" in api_ids, "for_api() must include virtual 'auto' entry"
         assert (api_ids - {"auto"}) == (all_ids - hidden), \
             f"for_api() mismatch: missing={all_ids - hidden - api_ids}, extra={api_ids - {'auto'} - all_ids}"
 
+    def test_for_api_hides_missing_local_models(self, registry, tmp_path):
+        """for_api() must omit local GGUF models whose files are missing on disk."""
+        # Empty models dir: no local llama_server/koboldcpp models should appear
+        api_empty = registry.for_api(models_dir=tmp_path)
+        local_providers = {"llama_server", "koboldcpp"}
+        assert not any(e["provider"] in local_providers for e in api_empty), \
+            f"Missing local models leaked into for_api(): {[e['id'] for e in api_empty if e['provider'] in local_providers]}"
+        assert any(e["id"] == "auto" for e in api_empty)
+
+        # Create one fake GGUF: only that local model should appear
+        default_local = registry.default_chat_model()
+        gguf = registry.get(default_local).get("gguf_filename")
+        if gguf:
+            (tmp_path / gguf).write_bytes(b"GGUF")
+            api_one = registry.for_api(models_dir=tmp_path)
+            local_ids = [e["id"] for e in api_one if e["provider"] in local_providers]
+            assert local_ids == [default_local], f"Expected only [{default_local}], got {local_ids}"
+
     def test_for_api_default_is_first(self, registry):
-        """The 'auto' virtual entry must be first and marked default, and default_chat_model must be listed."""
-        api_list = registry.for_api()
+        """The 'auto' virtual entry must be first and marked default, and default_chat_model must be listed when present."""
+        api_list = registry.for_api(include_missing_local=True)
         if api_list:
             assert api_list[0]["is_default"] is True, \
                 f"First model in for_api() is not marked as default: {api_list[0]}"
