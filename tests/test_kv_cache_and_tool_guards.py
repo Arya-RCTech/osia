@@ -1031,7 +1031,7 @@ class TestDiagnosticsAndMetricFiltering:
 
 
 class TestGemma4PrefixStableTemplate:
-    TEMPLATE_PATH = Path(PROJECT_ROOT) / "koboldcpp" / "gemma4_prefix_stable.jinja"
+    TEMPLATE_PATH = Path(PROJECT_ROOT) / "llm_models" / "gemma4_prefix_stable.jinja"
 
     @classmethod
     def _load_template(cls):
@@ -1277,7 +1277,7 @@ class TestGemma4PrefixStableTemplate:
         cfg = registry.get("gemma-4-12b-qat")
         assert cfg.get("chat_template_file") == "gemma4_prefix_stable.jinja"
 
-        kobold_dir = Path(PROJECT_ROOT) / "koboldcpp"
+        kobold_dir = Path(PROJECT_ROOT) / "llm_models"
         assert (kobold_dir / cfg["chat_template_file"]).is_file()
 
         cmd = kobold_manager.build_kobold_launch_cmd(

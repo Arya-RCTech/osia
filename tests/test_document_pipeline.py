@@ -130,8 +130,9 @@ def test_document_pipeline(tmp_db):
     db = tmp_db
     
     # Verify migration columns exist
-    db.cursor.execute("PRAGMA table_info(documents)")
-    cols = [r[1] for r in db.cursor.fetchall()]
+    cur = db.conn.cursor()
+    cur.execute("PRAGMA table_info(documents)")
+    cols = [r[1] for r in cur.fetchall()]
     print(f"Documents table columns: {cols}")
     for req_col in ["file_hash", "approx_tokens", "excerpt", "parser_tier"]:
         assert req_col in cols, f"Missing required column {req_col} in documents table"
@@ -172,15 +173,16 @@ def test_document_pipeline(tmp_db):
     assert "Quarter" in res2.markdown or "Performance" in res2.markdown
     print("✅ TEST 3 PASSED!")
 
-    # 4. Test Tier 3 Docling on Office Format (.docx)
-    print("\n--- TEST 4: Tier 3 (Docling) Office Format (.docx) ---")
+    # 4. Test Tier 1B Native Office (.docx)
+    print("\n--- TEST 4: Tier 1B (Native Python) Office Format (.docx) ---")
     docx_bytes = create_sample_docx()
     res3 = document_engine.process_document(docx_bytes, "system_specs.docx", "docx", privacy_mode=True)
     print(f"Processed with Tier: {res3.parser_tier}")
     print(f"Approx Tokens: {res3.approx_tokens}")
     print(f"Markdown preview:\n{res3.markdown[:250]}...")
-    assert res3.parser_tier == "tier3_docling", f"Expected tier3_docling, got {res3.parser_tier}"
+    assert res3.parser_tier == "tier1_office", f"Expected tier1_office, got {res3.parser_tier}"
     assert "OSIA System Specifications" in res3.markdown
+    assert "OnDuty (Gemma 4)" in res3.markdown
     print("✅ TEST 4 PASSED!")
 
     # 5. Test Excerpt Extraction and Bounds

@@ -120,20 +120,25 @@ DEFAULT_PARAM_ALIASES = {
 }
 
 
-def _clean_description(desc: str, max_words: int = 35) -> str:
+def _clean_description(desc: str, max_words: int = 12, strip_examples: bool = False) -> str:
     """Truncates description strings cleanly to <= max_words."""
     if not desc:
         return ""
-    words = desc.strip().split()
+    cleaned = desc.strip()
+    if strip_examples:
+        # Remove parenthetical examples and leading filler words to keep pinned schemas lean
+        cleaned = re.sub(r"\s*\([^)]*\)", "", cleaned)
+        cleaned = re.sub(r"^(?:Optional\s+|The\s+|A\s+|An\s+)", "", cleaned, flags=re.IGNORECASE)
+    words = cleaned.split()
     if len(words) <= max_words:
         return " ".join(words)
-    return " ".join(words[:max_words]).rstrip(".,;:-") + "..."
+    return " ".join(words[:max_words]).rstrip(".,;:-")
 
 
 def _clean_schema_node(node: Any) -> Any:
     """
     Recursively strips 'title' from all levels, strips 'default': None,
-    collapses Pydantic v2 anyOf with null, and truncates 'description' <= 35 words.
+    collapses Pydantic v2 anyOf with null, and compresses parameter descriptions.
     """
     if isinstance(node, dict):
         node = dict(node)
@@ -156,9 +161,14 @@ def _clean_schema_node(node: Any) -> Any:
                     if k not in node:
                         node[k] = v
 
-        # 4. Truncate description cleanly to <= 35 words
+        # 4. Compress parameter descriptions (drop redundant ones when enum is already explicit)
         if "description" in node and isinstance(node["description"], str):
-            node["description"] = _clean_description(node["description"], max_words=35)
+            if "enum" in node:
+                del node["description"]
+            else:
+                node["description"] = _clean_description(
+                    node["description"], max_words=6, strip_examples=True
+                )
 
         # 5. Recurse into all children
         for k, v in list(node.items()):
@@ -177,7 +187,7 @@ def compile_slim_schema(name: str, description: str, schema: type[BaseModel]) ->
     - Recursively strips 'title' from all levels.
     - Strips 'default': None.
     - Collapses anyOf null variants.
-    - Truncates descriptions <= 35 words.
+    - Compresses descriptions to minimize pinned schema token footprint.
     - Returns standard function calling schema format.
     """
     if hasattr(schema, "model_json_schema"):
@@ -188,7 +198,7 @@ def compile_slim_schema(name: str, description: str, schema: type[BaseModel]) ->
         raw_schema = {}
 
     cleaned_schema = _clean_schema_node(raw_schema)
-    clean_desc = _clean_description(description, max_words=35)
+    clean_desc = _clean_description(description, max_words=12, strip_examples=True)
     return {
         "type": "function",
         "function": {
@@ -360,8 +370,8 @@ class ToolRegistry:
         fs_read_patterns = [
             r"\b(list_directory|find_files|read_file|inspect_file_metadata|plocate)\b",
             r"\b(files?|folders?|director(?:y|ies)|partitions?|disks?|mounts?|subfolders?|music|songs?|tracks?|audios?|videos?|photos?|images?|albums?|artists?|genres?|metadata|tags?|exif|headers?|durations?)\b",
-            r"(?:^|\s)(?:/home/|~/|\./)",
-            r"\.(?:pdf|md|txt|docx?|xlsx?|pptx?|csv|json|py|sh|dart|yaml|yml|log|png|jpe?g|webp|gif|bmp|tiff?|flac|mp3|m4a|aac|ogg|opus|wav|wma|mp4|mkv|webm|avi|mov|zip|tar|gz|tgz|bz2|xz|7z|ts|js|tsx|jsx|css|html|toml|ini|cfg|conf)\b",
+            r"(?:^|\s)(?:/home/|~/|\./|[a-zA-Z]:[\\/]|~[\\/]|\.[\\/]|%[a-zA-Z_]+%)",
+            r"\.(?:pdf|md|txt|docx?|xlsx?|pptx?|csv|json|py|sh|ps1|bat|cmd|dart|yaml|yml|log|png|jpe?g|webp|gif|bmp|tiff?|flac|mp3|m4a|aac|ogg|opus|wav|wma|mp4|mkv|webm|avi|mov|zip|tar|gz|tgz|bz2|xz|7z|ts|js|tsx|jsx|css|html|toml|ini|cfg|conf)\b",
             r"\b(list|show|view|find|locate|search|read|open|cat|inspect|examine)\b.*?\b(files?|dir|directory|folder|paths?|code|script|lines?|pattern|contents?|metadata|tags?|headers?|exif|music|songs?|tracks?|audios?|videos?|photos?|images?|albums?|artists?|genres?|durations?)\b",
         ]
         if any(re.search(p, msg, re.DOTALL) for p in fs_read_patterns):
@@ -381,9 +391,9 @@ class ToolRegistry:
             r"(?:"
             r"\b(?:files?|folders?|dir|directory|paths?|code|script|lines?|text|notes?|docs?|documents?|markdown|readme|report|summary|config|log|output|music|songs?|tracks?|audios?|videos?|photos?|images?|albums?|subfolders?)\b"
             r"|"
-            r"\.(?:pdf|md|txt|docx?|xlsx?|pptx?|csv|json|py|sh|dart|yaml|yml|log|png|jpe?g|webp|gif|flac|mp3|m4a|aac|ogg|opus|wav|wma|mp4|mkv|webm|avi|mov|zip|tar|gz|tgz|bz2|xz|7z|ts|js|tsx|jsx|css|html|toml|ini|cfg|conf)\b"
+            r"\.(?:pdf|md|txt|docx?|xlsx?|pptx?|csv|json|py|sh|ps1|bat|cmd|dart|yaml|yml|log|png|jpe?g|webp|gif|flac|mp3|m4a|aac|ogg|opus|wav|wma|mp4|mkv|webm|avi|mov|zip|tar|gz|tgz|bz2|xz|7z|ts|js|tsx|jsx|css|html|toml|ini|cfg|conf)\b"
             r"|"
-            r"(?:/home/|~/|\./)"
+            r"(?:/home/|~/|\./|[a-zA-Z]:[\\/]|~[\\/]|\.[\\/]|%[a-zA-Z_]+%)"
             r")"
         )
         fs_write_patterns = [
@@ -397,9 +407,10 @@ class ToolRegistry:
 
         # shell (strictly gated by explicit command/script/execute keywords)
         shell_patterns = [
-            r"\b(run_shell|shell\s+script|bash\s+script)\b",
-            r"\b(run|exec|execute)\s+(?:a\s+|the\s+|this\s+)?(?:shell\s+|bash\s+|terminal\s+)?(?:command|cmd|script)\b",
+            r"\b(run_shell|shell\s+script|bash\s+script|batch\s+script|powershell|pwsh)\b",
+            r"\b(run|exec|execute)\s+(?:a\s+|the\s+|this\s+)?(?:shell\s+|bash\s+|powershell\s+|pwsh\s+|cmd\s+|batch\s+|terminal\s+)?(?:command|cmd|script)\b",
             r"\b(execute|run\s+command)\b",
+            r"\.(?:ps1|bat)\b",
         ]
         if any(re.search(p, msg, re.DOTALL) for p in shell_patterns):
             active.add("shell")
@@ -662,11 +673,20 @@ class ToolRegistry:
         # 2. Quote unquoted keys (e.g. {path: ...} -> {"path": ...})
         fixed_keys = re.sub(r"([{,]\s*)([a-zA-Z_][a-zA-Z0-9_]*)\s*:", r'\1"\2":', cleaned)
 
-        # 3. Try standard JSON parsing
+        # 3. Try standard JSON parsing (with unescaped Windows backslash fallback)
         try:
             val = json.loads(fixed_keys)
             if isinstance(val, dict):
                 return val
+        except json.JSONDecodeError:
+            try:
+                # Escape raw Windows backslashes (including \b, \t, \n, \r, \f, \u in paths like \backend, \tools)
+                escaped_win = re.sub(r'\\(?!["\\])', r"\\\\", fixed_keys)
+                val = json.loads(escaped_win)
+                if isinstance(val, dict):
+                    return val
+            except Exception:
+                pass
         except Exception:
             pass
 
@@ -975,6 +995,7 @@ class ToolRegistry:
         projected.pop("converted_markdown_path", None)
         projected.pop("parser_tier", None)
         projected.pop("sources", None)
+        projected.pop("items", None)
 
         if max_tokens is not None:
             budget = max_tokens
@@ -1340,6 +1361,10 @@ _SEARCH_TOOL_SYNONYMS: Dict[str, List[str]] = {
     "terminal": ["run_shell"],
     "command": ["run_shell"],
     "bash": ["run_shell"],
+    "powershell": ["run_shell"],
+    "pwsh": ["run_shell"],
+    "cmd": ["run_shell"],
+    "batch": ["run_shell"],
     "doc": ["search_document", "list_library_documents"],
     "document": ["search_document", "list_library_documents"],
     "pdf": ["read_file", "search_document", "list_library_documents"],

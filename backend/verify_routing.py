@@ -228,7 +228,7 @@ def main():
             chosen_domain_str = ", ".join(chosen_domains)
 
             # Extract a preview of the user prompt (first 150 chars)
-            preview = str(doc_text)[:150].replace("\n", " ").strip()
+            preview = (doc_text)[:150].replace("\n", " ").strip()
 
             # Log every decision
             scores_str = " | ".join([f"{d}: {s:.3f}" for d, s in sorted(scores.items(), key=lambda x: -x[1])])

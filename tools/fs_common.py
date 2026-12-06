@@ -3,6 +3,7 @@ fs_common.py — Shared filesystem discovery, path resolution, and formatting he
 """
 
 import os
+import sys
 import json
 import difflib
 import subprocess
@@ -21,6 +22,10 @@ NOISY_DIRS = {
     '.cargo', '.rustup', '.gradle', '.android', '.wine', '.gemini',
     '.Trash', '.Trash-1000', 'site-packages', 'dist', 'target',
     '.mypy_cache', '.pytest_cache',
+    # Windows system / cache directories
+    'Windows', 'Program Files', 'Program Files (x86)', 'ProgramData',
+    '$Recycle.Bin', '$WinREAgent', 'System Volume Information',
+    'Recovery', 'PerfLogs', 'MSOCache', 'AppData',
 }
 
 
@@ -42,6 +47,37 @@ def get_global_search_roots() -> List[str]:
     to ignore sandbox/container bind mounts on the same filesystem.
     """
     home = str(Path.home().resolve())
+
+    if sys.platform == "win32":
+        roots: List[str] = [home]
+        home_drive = os.path.splitdrive(home)[0].upper()
+        drive_candidates: List[str] = []
+        try:
+            import psutil  # type: ignore[import-untyped]
+            for part in psutil.disk_partitions(all=False):
+                mp = part.mountpoint
+                opts = (part.opts or "").lower()
+                if "cdrom" in opts or not mp:
+                    continue
+                drive_candidates.append(mp)
+        except Exception:
+            if hasattr(os, "listdrives"):
+                try:
+                    drive_candidates.extend(os.listdrives())
+                except Exception:
+                    pass
+        for mp in drive_candidates:
+            drv = os.path.splitdrive(mp)[0].upper()
+            if not drv or drv == home_drive:
+                continue
+            try:
+                resolved_mp = str(Path(mp).resolve())
+                if os.path.isdir(resolved_mp) and resolved_mp not in roots:
+                    roots.append(resolved_mp)
+            except Exception:
+                continue
+        return roots
+
     seen_devs = set()
     try:
         seen_devs.add(os.stat(home).st_dev)
@@ -131,6 +167,8 @@ def get_unmounted_partitions() -> List[Dict[str, Any]]:
     Checks for unmounted physical partitions (e.g. secondary NVMe/SATA drives)
     that are not mounted. Returns a list of partitions with their name, size, fstype, label.
     """
+    if not sys.platform.startswith("linux"):
+        return []
     try:
         res = subprocess.run(
             ["lsblk", "-J", "-o", "NAME,MOUNTPOINT,FSTYPE,SIZE,LABEL"],

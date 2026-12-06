@@ -49,9 +49,11 @@ class OsiaColors {
 }
 
 /// Global UI zoom (Ctrl+scroll). Applied as a text scaler, so text re-renders as vectors (no pixelation).
+/// Base multiplier is 1.10 (+10% global readability boost across the entire app).
 class OsiaZoom {
   OsiaZoom._();
-  static const min = 0.9, max = 1.3, step = 0.05; // hard limits so the UI can't break
+  static const double baseMultiplier = 1.10;
+  static const min = 0.9, max = 1.4, step = 0.05; // hard limits so the UI can't break
   static final scale = ValueNotifier<double>(1.0);
   static void nudge(double d) => scale.value = (scale.value + d).clamp(min, max);
   static void reset() => scale.value = 1.0;

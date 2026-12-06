@@ -53,28 +53,32 @@ class _OsiaAppState extends State<OsiaApp> {
     }
   }
 
-  /// Find the backend `api.py` by navigating up from this Flutter project
-  /// directory. Works regardless of where the executable is run from because
-  /// it resolves from Platform.resolvedExecutable in release mode, or from
-  /// the current working directory in debug mode.
+  /// Find the backend `api.py` by walking up from both the current working
+  /// directory and `Platform.resolvedExecutable` so release builds work even
+  /// when launched from Windows Explorer or a shortcut.
   String? _findApiPy() {
-    // In debug mode, the working dir is usually the Flutter project root.
-    // The backend sits one level up (in "Osia Build 2.0/").
-    // Walk up from CWD looking for api.py next to this flutter_ui dir.
-    var dir = Directory.current;
-    for (var i = 0; i < 5; i++) {
-      final candidate = File('${dir.path}${Platform.pathSeparator}backend${Platform.pathSeparator}api.py');
-      if (candidate.existsSync()) {
-        return candidate.path;
+    final startDirs = <Directory>[
+      Directory.current,
+      File(Platform.resolvedExecutable).parent,
+    ];
+    final visited = <String>{};
+    for (final start in startDirs) {
+      var dir = start;
+      for (var i = 0; i < 8; i++) {
+        final key = dir.path;
+        if (!visited.add(key)) {
+          dir = dir.parent;
+          continue;
+        }
+        final candidate = File(
+          '${dir.path}${Platform.pathSeparator}backend${Platform.pathSeparator}api.py',
+        );
+        if (candidate.existsSync()) {
+          return candidate.path;
+        }
+        if (dir.parent.path == dir.path) break;
+        dir = dir.parent;
       }
-      // Also check parent
-      final parentCandidate = File(
-        '${dir.parent.path}${Platform.pathSeparator}backend${Platform.pathSeparator}api.py',
-      );
-      if (parentCandidate.existsSync()) {
-        return parentCandidate.path;
-      }
-      dir = dir.parent;
     }
     return null;
   }
@@ -92,16 +96,27 @@ class _OsiaAppState extends State<OsiaApp> {
         try {
           final apiDir = File(apiPath).parent.path;
           final projectRoot = File(apiDir).parent.path;
-          String pythonExe = Platform.isWindows ? 'python' : 'python3';
-          
-          // Check for local venv (one level up from projectRoot)
           final repoRoot = File(projectRoot).parent.path;
-          final venvWin = File('$repoRoot\\venv\\Scripts\\python.exe');
-          final venvUnix = File('$repoRoot/venv/bin/python');
-          if (Platform.isWindows && venvWin.existsSync()) {
-            pythonExe = venvWin.path;
-          } else if (!Platform.isWindows && venvUnix.existsSync()) {
-            pythonExe = venvUnix.path;
+          String pythonExe = Platform.isWindows ? 'python' : 'python3';
+
+          // Check project-local and parent-repo venvs before falling back to PATH
+          final sep = Platform.pathSeparator;
+          final venvCandidates = Platform.isWindows
+              ? <String>[
+                  '$projectRoot${sep}venv${sep}Scripts${sep}python.exe',
+                  '$projectRoot$sep.venv${sep}Scripts${sep}python.exe',
+                  '$repoRoot${sep}venv${sep}Scripts${sep}python.exe',
+                ]
+              : <String>[
+                  '$projectRoot/venv/bin/python',
+                  '$projectRoot/.venv/bin/python',
+                  '$repoRoot/venv/bin/python',
+                ];
+          for (final cand in venvCandidates) {
+            if (File(cand).existsSync()) {
+              pythonExe = cand;
+              break;
+            }
           }
 
           _backendProcess = await Process.start(
@@ -129,6 +144,26 @@ class _OsiaAppState extends State<OsiaApp> {
 
     // Initialize the provider (waits for backend to be ready)
     await _chatProvider.initialize();
+    _loadSavedZoom();
+  }
+
+  Future<void> _loadSavedZoom() async {
+    try {
+      final client = HttpClient();
+      client.connectionTimeout = const Duration(seconds: 2);
+      final req = await client.getUrl(Uri.parse('http://127.0.0.1:8000/api/v1/settings'));
+      final resp = await req.close();
+      if (resp.statusCode == 200) {
+        final body = await resp.transform(utf8.decoder).join();
+        final data = jsonDecode(body) as Map<String, dynamic>;
+        final settings = data['settings'] as Map<String, dynamic>?;
+        final saved = settings?['ui_zoom_scale'];
+        if (saved is num) {
+          OsiaZoom.scale.value = saved.toDouble().clamp(OsiaZoom.min, OsiaZoom.max);
+        }
+      }
+      client.close();
+    } catch (_) {}
   }
 
   /// Gracefully terminate backend processes and release port 8000
@@ -145,10 +180,24 @@ class _OsiaAppState extends State<OsiaApp> {
 
     // 2. Terminate the spawned child process if any
     if (_backendProcess != null) {
-      _backendProcess!.kill(ProcessSignal.sigterm);
-      await Future.delayed(const Duration(seconds: 2));
-      _backendProcess!.kill(ProcessSignal.sigkill);
+      final proc = _backendProcess!;
       _backendProcess = null;
+      if (Platform.isWindows) {
+        // Wait briefly for graceful FastAPI lifespan teardown, then tree-kill
+        try {
+          await proc.exitCode.timeout(const Duration(milliseconds: 1500));
+        } catch (_) {
+          try {
+            await Process.run('taskkill', ['/F', '/T', '/PID', '${proc.pid}']);
+          } catch (_) {
+            proc.kill();
+          }
+        }
+      } else {
+        proc.kill(ProcessSignal.sigterm);
+        await Future.delayed(const Duration(seconds: 2));
+        proc.kill(ProcessSignal.sigkill);
+      }
     }
   }
 
@@ -171,7 +220,9 @@ class _OsiaAppState extends State<OsiaApp> {
         builder: (context, child) => ValueListenableBuilder<double>(
           valueListenable: OsiaZoom.scale,
           builder: (_, z, _) => MediaQuery(
-            data: MediaQuery.of(context).copyWith(textScaler: TextScaler.linear(z)),
+            data: MediaQuery.of(context).copyWith(
+              textScaler: TextScaler.linear(z * OsiaZoom.baseMultiplier),
+            ),
             child: child!,
           ),
         ),

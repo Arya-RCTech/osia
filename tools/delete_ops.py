@@ -95,8 +95,25 @@ def batch_delete_files(paths: List[str], base_dir: Optional[str] = None) -> Dict
             Path("/dev").resolve(),
             Path("/run").resolve(),
         }
+        if os.name == "nt":
+            protected.add(Path.home().resolve().parent)
+            for env_var in ("SystemRoot", "ProgramFiles", "ProgramFiles(x86)", "ProgramData"):
+                env_val = os.environ.get(env_var)
+                if env_val:
+                    try:
+                        protected.add(Path(env_val).resolve())
+                    except Exception:
+                        pass
+            for letter in "ABCDEFGHIJKLMNOPQRSTUVWXYZ":
+                drv = f"{letter}:\\"
+                if os.path.exists(drv):
+                    try:
+                        protected.add(Path(drv).resolve())
+                    except Exception:
+                        pass
         if base_path is not None:
             protected.add(base_path.resolve())
+        protected_norm = {os.path.normcase(str(p)) for p in protected}
 
         seen_targets = set()
         deleted_paths: List[str] = []
@@ -115,7 +132,7 @@ def batch_delete_files(paths: List[str], base_dir: Optional[str] = None) -> Dict
                 continue
             seen_targets.add(key)
 
-            if not os.path.islink(target) and target.resolve() in protected:
+            if not os.path.islink(target) and os.path.normcase(str(target.resolve())) in protected_norm:
                 errors.append(f"Refusing to delete protected directory '{target.resolve()}'.")
                 continue
 

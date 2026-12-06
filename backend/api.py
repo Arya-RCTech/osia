@@ -51,7 +51,6 @@ hf_cache_dir.mkdir(parents=True, exist_ok=True)
 # Set cache location outside osia v0 directory
 os.environ["HF_HOME"] = str(hf_cache_dir)
 os.environ["HUGGINGFACE_HUB_CACHE"] = str(hf_cache_dir)
-os.environ["FASTEMBED_CACHE_PATH"] = str(hf_cache_dir)
 # Start online for first load, user will change to 1 later
 os.environ["HF_HUB_OFFLINE"] = "0"
 # Suppress advisory warnings since transformers is only used for tokenizers
@@ -214,6 +213,15 @@ app = FastAPI(
     description="Headless REST interface for the Osia ContextEngine (Refactored).",
     lifespan=lifespan,
 )
+
+# Disable FastAPI >=0.165 native OpenTelemetry wrapper when present (ChromaDB registers
+# a global OTEL tracer provider that triggers a get_logger() signature mismatch with
+# opentelemetry-api 1.46).
+_native_telemetry = getattr(app, "_native_telemetry", None)
+if _native_telemetry is not None and isinstance(getattr(_native_telemetry, "config", None), dict):
+    _native_telemetry.config["tracing"] = False
+    _native_telemetry.config["metrics"] = False
+    _native_telemetry.config["logs"] = False
 
 app.add_middleware(
     CORSMiddleware,
@@ -861,7 +869,7 @@ def health():
     import kobold_manager
     active_models = []
     for model_id in registry.all_models():
-        if registry.provider_for(model_id) == "koboldcpp":
+        if registry.provider_for(model_id) in ("llama_server", "koboldcpp"):
             port = registry.get_port(model_id)
             if port and kobold_manager.is_port_in_use(port):
                 active_models.append(model_id)
@@ -883,6 +891,229 @@ def system_metrics():
     """Live CPU, RAM, GPU (util, VRAM, hotspot temp), and rolling mean TTFT."""
     from hardware_monitor import hardware_monitor
     return hardware_monitor.snapshot()
+
+
+@app.get("/api/v1/system/capabilities")
+def system_capabilities():
+    """Return OS, CPU, RAM, GPU, and KoboldCpp capability metadata for installers/onboarding."""
+    import kobold_manager
+    return kobold_manager.detect_system_capabilities()
+
+
+# ── Settings & Encrypted Secrets Vault ───────────────────────────────────────
+
+class SecretUpdateRequest(BaseModel):
+    value: str
+
+
+def _reload_engine_clients() -> None:
+    if engine is not None and hasattr(engine, "transport"):
+        try:
+            engine.transport.reload_clients()
+        except Exception as e:
+            print(f"⚠️ Failed to hot-reload LLM clients: {e}")
+
+
+def _local_models_disk_status() -> list[dict]:
+    import kobold_manager
+    kobold_dir = kobold_manager.resolve_kobold_dir()
+    items: list[dict] = []
+    for model_id, cfg in registry.all_models().items():
+        if cfg.get("provider") not in ("llama_server", "koboldcpp"):
+            continue
+        gguf = cfg.get("gguf_filename")
+        if not gguf:
+            continue
+        gguf_path = kobold_dir / gguf
+        exists = gguf_path.exists()
+        size_gb = round(gguf_path.stat().st_size / (1024 ** 3), 2) if exists else 0.0
+        items.append({
+            "id": model_id,
+            "display_name": cfg.get("display_name", model_id),
+            "filename": gguf,
+            "installed": exists,
+            "size_gb": size_gb,
+        })
+    return items
+
+
+@app.get("/api/v1/settings")
+def get_settings():
+    """Return non-secret app settings, hardware capabilities, local GGUF status, slot cache stats, and user profile."""
+    import kobold_manager
+    import llama_server_manager
+    from app_settings import app_settings
+
+    return {
+        "settings": app_settings.get_all(),
+        "capabilities": kobold_manager.detect_system_capabilities(),
+        "local_models": _local_models_disk_status(),
+        "slot_cache": llama_server_manager.get_slot_cache_stats(),
+        "user_profile": app_settings.get_user_profile(),
+    }
+
+
+@app.patch("/api/v1/settings")
+def patch_settings(patch: dict):
+    """Persist non-secret app settings and apply live runtime updates."""
+    import llama_server_manager
+    from app_settings import app_settings
+    try:
+        updated = app_settings.update(patch)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+    # Apply live reranker idle timeout if updated
+    if "reranker_idle_unload_s" in patch:
+        try:
+            import onnx_reranker
+            onnx_reranker.RERANK_IDLE_UNLOAD_SECONDS = float(updated["reranker_idle_unload_s"])
+        except Exception:
+            pass
+
+    # Immediately enforce new SSD slot cache limit if lowered
+    if "slot_cache_max_gb" in patch:
+        try:
+            llama_server_manager._enforce_slot_cache_lru()
+        except Exception:
+            pass
+
+    return {"settings": updated, "slot_cache": llama_server_manager.get_slot_cache_stats()}
+
+
+@app.delete("/api/v1/settings/slot-cache")
+def clear_slot_cache():
+    """Delete all saved llama-server SSD KV/DeltaNet slot files."""
+    import llama_server_manager
+    return {"slot_cache": llama_server_manager.clear_all_slots()}
+
+
+@app.put("/api/v1/settings/profile")
+def update_user_profile(profile: dict):
+    """Update user_profile.json and refresh active engine profile in memory."""
+    from app_settings import app_settings
+    saved = app_settings.update_user_profile(profile)
+    if engine is not None and hasattr(engine, "db"):
+        engine.db.user_profile = engine.db._load_profile()
+    return {"user_profile": saved}
+
+
+@app.get("/api/v1/settings/secrets")
+def list_secrets():
+    """Return masked status for all API keys (never raw secret values)."""
+    from secrets_vault import vault
+    return vault.list_status()
+
+
+@app.put("/api/v1/settings/secrets/{key_id}")
+def put_secret(key_id: str, req: SecretUpdateRequest):
+    """Encrypt and store a single API key in the OS-protected vault, then hot-reload clients."""
+    from secrets_vault import vault
+    try:
+        status = vault.set_secret(key_id, req.value)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    _reload_engine_clients()
+    return status
+
+
+@app.delete("/api/v1/settings/secrets/{key_id}")
+def delete_secret(key_id: str):
+    """Remove a single API key from the vault and hot-reload clients."""
+    from secrets_vault import vault
+    try:
+        removed = vault.delete_secret(key_id)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    _reload_engine_clients()
+    return {"key_id": key_id, "removed": removed}
+
+
+@app.delete("/api/v1/settings/secrets")
+def clear_all_secrets():
+    """Remove all stored API keys from the encrypted vault."""
+    from secrets_vault import vault
+    vault.clear_all()
+    _reload_engine_clients()
+    return {"cleared": True}
+
+
+@app.post("/api/v1/settings/secrets/{key_id}/test")
+def test_secret(key_id: str):
+    """Run a lightweight live connectivity check for a stored API key."""
+    import time
+    import requests
+    from secrets_vault import vault, ALLOWED_SECRET_KEYS
+
+    if key_id not in ALLOWED_SECRET_KEYS:
+        raise HTTPException(status_code=400, detail=f"Unsupported key_id: {key_id}")
+
+    key_val = vault.get_secret(key_id)
+    if not key_val:
+        return {"ok": False, "latency_ms": 0, "message": "Key not configured"}
+
+    t0 = time.perf_counter()
+    try:
+        if key_id == "GEMINI_API_KEY":
+            resp = requests.get(
+                "https://generativelanguage.googleapis.com/v1beta/models",
+                params={"key": key_val, "pageSize": 1},
+                timeout=8,
+            )
+            ok = resp.status_code == 200
+            msg = "Connected" if ok else f"HTTP {resp.status_code}"
+        elif key_id == "GROQ_API_KEY":
+            resp = requests.get(
+                "https://api.groq.com/openai/v1/models",
+                headers={"Authorization": f"Bearer {key_val}"},
+                timeout=8,
+            )
+            ok = resp.status_code == 200
+            msg = "Connected" if ok else f"HTTP {resp.status_code}"
+        elif key_id == "NVIDIA_API_KEY":
+            resp = requests.get(
+                "https://integrate.api.nvidia.com/v1/models",
+                headers={"Authorization": f"Bearer {key_val}"},
+                timeout=8,
+            )
+            ok = resp.status_code == 200
+            msg = "Connected" if ok else f"HTTP {resp.status_code}"
+        elif key_id == "TAVILY_API_KEY":
+            resp = requests.post(
+                "https://api.tavily.com/search",
+                json={"api_key": key_val, "query": "ping", "max_results": 1},
+                timeout=8,
+            )
+            ok = resp.status_code == 200
+            msg = "Connected" if ok else f"HTTP {resp.status_code}"
+        elif key_id == "LLAMA_CLOUD_API_KEY":
+            resp = requests.get(
+                "https://api.cloud.llamaindex.ai/api/v1/projects",
+                headers={"Authorization": f"Bearer {key_val}"},
+                timeout=8,
+            )
+            ok = resp.status_code == 200
+            msg = "Connected" if ok else f"HTTP {resp.status_code}"
+        elif key_id == "HF_TOKEN":
+            resp = requests.get(
+                "https://huggingface.co/api/whoami-v2",
+                headers={"Authorization": f"Bearer {key_val}"},
+                timeout=8,
+            )
+            ok = resp.status_code == 200
+            if ok:
+                user = resp.json().get("name") or "authenticated"
+                msg = f"Signed in as {user}"
+            else:
+                msg = f"HTTP {resp.status_code}"
+        else:
+            ok, msg = False, "Unsupported provider"
+    except Exception as e:
+        ok = False
+        msg = str(e)[:120]
+
+    latency_ms = int((time.perf_counter() - t0) * 1000)
+    return {"ok": ok, "latency_ms": latency_ms, "message": msg}
 
 
 # ── Shutdown ─────────────────────────────────────────────────────────────────
@@ -912,8 +1143,13 @@ def shutdown_server():
 
     def _do_shutdown():
         time.sleep(0.1)
-        os.kill(os.getpid(), signal.SIGTERM)
-        # Fallback if open SSE sockets or worker threads block Uvicorn's SIGTERM exit
+        if sys.platform == "win32":
+            # SIGINT lets Uvicorn run FastAPI lifespan teardown (SQLite WAL checkpoint)
+            # instead of Win32 TerminateProcess triggered by os.kill(..., SIGTERM).
+            signal.raise_signal(signal.SIGINT)
+        else:
+            os.kill(os.getpid(), signal.SIGTERM)
+        # Fallback if open SSE sockets or worker threads block Uvicorn's graceful exit
         time.sleep(1.5)
         os._exit(0)
 
@@ -994,7 +1230,11 @@ if __name__ == "__main__":
     class EndpointFilter(logging.Filter):
         def filter(self, record: logging.LogRecord) -> bool:
             # Uvicorn access log args are (client_addr, method, path, http_version, status_code)
-            return not (isinstance(record.args, tuple) and len(record.args) >= 3 and record.args[2] == "/api/v1/health")
+            return not (
+                isinstance(record.args, tuple)
+                and len(record.args) >= 3
+                and record.args[2] in ("/api/v1/health", "/api/v1/system/metrics")
+            )
     
     logging.getLogger("uvicorn.access").addFilter(EndpointFilter())
     uvicorn.run(app, host="127.0.0.1", port=8000, reload=False)

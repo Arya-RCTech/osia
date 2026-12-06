@@ -88,6 +88,11 @@ class StateManager:
                 self._thread_tool_state.pop(thread_id, None)
             if hasattr(self, "_recurrent_prefix_cache") and self._recurrent_prefix_cache is not None:
                 self._recurrent_prefix_cache.pop(thread_id, None)
+            try:
+                import llama_server_manager
+                llama_server_manager.delete_thread_slots(thread_id)
+            except Exception:
+                pass
         return deleted
 
     def update_document_descriptions(self, descriptions): return self.db.update_document_descriptions(descriptions, self.current_thread_id)
@@ -164,6 +169,7 @@ class StateManager:
         messages: list[dict],
         thinking: bool,
         tools_sig: tuple[str, ...] = (),
+        last_db_msg_id: Optional[int] = None,
     ) -> None:
         if not hasattr(self, "_recurrent_prefix_cache") or self._recurrent_prefix_cache is None:
             self._recurrent_prefix_cache = {}
@@ -173,6 +179,7 @@ class StateManager:
             "messages": messages,
             "thinking": thinking,
             "tools_sig": tools_sig,
+            "last_db_msg_id": last_db_msg_id,
         }
 
     def clear_recurrent_prefix_cache(self, thread_id: Optional[int] = None) -> None:

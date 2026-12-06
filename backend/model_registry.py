@@ -92,7 +92,19 @@ class ModelRegistry:
         return self.get(model_id).get("supports_thinking", False)
 
     def is_multimodal(self, model_id: str) -> bool:
-        return self.get(model_id).get("multimodal", False)
+        cfg = self.get(model_id)
+        if not cfg.get("multimodal", False):
+            return False
+        if cfg.get("provider") in ("koboldcpp", "llama_server"):
+            mmproj = cfg.get("mmproj_filename")
+            if not mmproj:
+                return False
+            try:
+                from llama_server_manager import resolve_models_dir
+                return (resolve_models_dir() / str(mmproj)).is_file()
+            except Exception:
+                return bool(mmproj)
+        return True
 
     def is_routable(self, model_id: str) -> bool:
         return self.get(model_id).get("routable", False)
@@ -126,8 +138,8 @@ class ModelRegistry:
     # -------------------------------------------------------------------------
     def get_api_key(self, provider: str) -> str | None:
         """
-        Look up the API key for a provider by reading the env var named in
-        models.json under providers.<provider>.api_key_env.
+        Look up the API key for a provider from the encrypted local secrets vault
+        (falling back to environment variables for dev/CI overrides).
 
         Example models.json entry:
             "providers": { "groq": { "api_key_env": "GROQ_API_KEY" } }
@@ -139,6 +151,13 @@ class ModelRegistry:
         )
         if not env_var:
             return None
+        try:
+            from secrets_vault import vault
+            val = vault.get_secret(env_var)
+            if val:
+                return val
+        except Exception:
+            pass
         return os.getenv(env_var)
 
     def get_api_key_for_model(self, model_id: str) -> str | None:
@@ -175,7 +194,7 @@ class ModelRegistry:
         Internal models (Embedder, summariser, gpt-oss) are hidden.
         """
         models_dict = self.all_models()
-        hidden = {"Embedder", "gemini-3.5-flash-lite", "openai/gpt-oss-120b"}
+        hidden = {"Embedder", "Unlimited-OCR", "gemini-3.5-flash-lite", "openai/gpt-oss-120b"}
 
         # Auto entry first
         result = [{

@@ -85,7 +85,7 @@ class _MessageInputState extends State<MessageInput> {
     final provider = context.read<ChatProvider>();
     final hasAttach = provider.stagedAttachments.isNotEmpty;
     final hasImages = provider.stagedAttachments.any((a) =>
-        ['jpg', 'jpeg', 'png', 'gif', 'webp'].contains(a.file.path.split('.').last.toLowerCase()));
+        ['jpg', 'jpeg', 'png', 'gif', 'webp', 'bmp'].contains(a.file.path.split('.').last.toLowerCase()));
     
     // Allow send if there's text OR any attachment
     if ((text.isEmpty && !hasAttach) || !widget.enabled || provider.isUploadingAttachment) return;
@@ -162,16 +162,19 @@ class _MessageInputState extends State<MessageInput> {
     if (bytes.length >= 6 && bytes[0] == 0x47 && bytes[1] == 0x49 && bytes[2] == 0x46) {
       return 'gif';
     }
+    if (bytes.length >= 2 && bytes[0] == 0x42 && bytes[1] == 0x4D) {
+      return 'bmp';
+    }
     return 'png';
   }
 
   Future<File?> _readClipboardImage() async {
-    if (!Platform.isLinux) return null;
+    if (!Platform.isLinux && !Platform.isWindows) return null;
     try {
       List<int>? bytes;
       String ext = 'png';
 
-      // 0. Native GTK3 clipboard channel (works on both X11 & Wayland, no external tools needed)
+      // 0. Native clipboard channel (GTK3 on Linux X11/Wayland, Win32 on Windows)
       try {
         final nativeBytes = await _clipboardChannel.invokeMethod<Uint8List>('getClipboardImage');
         if (nativeBytes != null && nativeBytes.isNotEmpty) {
@@ -180,43 +183,44 @@ class _MessageInputState extends State<MessageInput> {
         }
       } catch (_) {}
 
-      // 1. Wayland (wl-paste) fallback
-      if (bytes == null && Platform.environment['WAYLAND_DISPLAY'] != null) {
-        final typesRes = await Process.run('wl-paste', ['--list-types']);
-        if (typesRes.exitCode == 0) {
-          final types = typesRes.stdout.toString().split('\n').map((s) => s.trim()).toList();
-          final mime = types.firstWhere(
-            (t) => t == 'image/png' || t == 'image/jpeg' || t == 'image/webp',
-            orElse: () => '',
-          );
-          if (mime.isNotEmpty) {
-            final imgRes = await Process.run('wl-paste', ['--type', mime], stdoutEncoding: null);
-            if (imgRes.exitCode == 0 && imgRes.stdout is List<int> && (imgRes.stdout as List<int>).isNotEmpty) {
-              bytes = imgRes.stdout as List<int>;
-              ext = mime == 'image/jpeg' ? 'jpg' : (mime == 'image/webp' ? 'webp' : 'png');
+      // 1-2. Linux-only CLI fallbacks (Wayland wl-paste / X11 xclip)
+      if (Platform.isLinux) {
+        if (bytes == null && Platform.environment['WAYLAND_DISPLAY'] != null) {
+          final typesRes = await Process.run('wl-paste', ['--list-types']);
+          if (typesRes.exitCode == 0) {
+            final types = typesRes.stdout.toString().split('\n').map((s) => s.trim()).toList();
+            final mime = types.firstWhere(
+              (t) => t == 'image/png' || t == 'image/jpeg' || t == 'image/webp',
+              orElse: () => '',
+            );
+            if (mime.isNotEmpty) {
+              final imgRes = await Process.run('wl-paste', ['--type', mime], stdoutEncoding: null);
+              if (imgRes.exitCode == 0 && imgRes.stdout is List<int> && (imgRes.stdout as List<int>).isNotEmpty) {
+                bytes = imgRes.stdout as List<int>;
+                ext = mime == 'image/jpeg' ? 'jpg' : (mime == 'image/webp' ? 'webp' : 'png');
+              }
             }
           }
         }
-      }
 
-      // 2. X11 (xclip) fallback
-      if (bytes == null) {
-        final typesRes = await Process.run('xclip', ['-selection', 'clipboard', '-t', 'TARGETS', '-o']);
-        if (typesRes.exitCode == 0) {
-          final types = typesRes.stdout.toString().split('\n').map((s) => s.trim()).toList();
-          final mime = types.firstWhere(
-            (t) => t == 'image/png' || t == 'image/jpeg' || t == 'image/webp',
-            orElse: () => '',
-          );
-          if (mime.isNotEmpty) {
-            final imgRes = await Process.run(
-              'xclip',
-              ['-selection', 'clipboard', '-t', mime, '-o'],
-              stdoutEncoding: null,
+        if (bytes == null) {
+          final typesRes = await Process.run('xclip', ['-selection', 'clipboard', '-t', 'TARGETS', '-o']);
+          if (typesRes.exitCode == 0) {
+            final types = typesRes.stdout.toString().split('\n').map((s) => s.trim()).toList();
+            final mime = types.firstWhere(
+              (t) => t == 'image/png' || t == 'image/jpeg' || t == 'image/webp',
+              orElse: () => '',
             );
-            if (imgRes.exitCode == 0 && imgRes.stdout is List<int> && (imgRes.stdout as List<int>).isNotEmpty) {
-              bytes = imgRes.stdout as List<int>;
-              ext = mime == 'image/jpeg' ? 'jpg' : (mime == 'image/webp' ? 'webp' : 'png');
+            if (mime.isNotEmpty) {
+              final imgRes = await Process.run(
+                'xclip',
+                ['-selection', 'clipboard', '-t', mime, '-o'],
+                stdoutEncoding: null,
+              );
+              if (imgRes.exitCode == 0 && imgRes.stdout is List<int> && (imgRes.stdout as List<int>).isNotEmpty) {
+                bytes = imgRes.stdout as List<int>;
+                ext = mime == 'image/jpeg' ? 'jpg' : (mime == 'image/webp' ? 'webp' : 'png');
+              }
             }
           }
         }
@@ -224,7 +228,7 @@ class _MessageInputState extends State<MessageInput> {
 
       if (bytes == null || bytes.isEmpty) return null;
       final tempDir = await getTemporaryDirectory();
-      final outFile = File('${tempDir.path}/clipboard_${DateTime.now().millisecondsSinceEpoch}.$ext');
+      final outFile = File('${tempDir.path}${Platform.pathSeparator}clipboard_${DateTime.now().millisecondsSinceEpoch}.$ext');
       await outFile.writeAsBytes(bytes);
       return outFile;
     } catch (_) {
@@ -258,14 +262,17 @@ class _MessageInputState extends State<MessageInput> {
     final provider = context.read<ChatProvider>();
     List<String> extList = ['txt', 'md', 'py', 'json', 'csv', 'js', 'dart', 'html', 'css', 'yaml', 'yml', 'c', 'cpp', 'java', 'go', 'rs', 'sh', 'pdf', 'docx', 'pptx', 'xlsx'];
     try {
-      final file = File('../config/extensions.json');
-      if (await file.exists()) {
-        final content = await file.readAsString();
-        final map = jsonDecode(content);
-        extList = List<String>.from(map['allowed_extensions']);
+      for (final relPath in ['config/extensions.json', '../config/extensions.json']) {
+        final file = File(relPath);
+        if (await file.exists()) {
+          final content = await file.readAsString();
+          final map = jsonDecode(content);
+          extList = List<String>.from(map['allowed_extensions']);
+          break;
+        }
       }
     } catch (e) {
-      debugPrint("Could not load extensions.json: \$e");
+      debugPrint('Could not load extensions.json: $e');
     }
 
     final result = await FilePicker.platform.pickFiles(

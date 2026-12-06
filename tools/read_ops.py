@@ -129,26 +129,34 @@ def read_file(
 
         # Case B: Rich Documents (.pdf, .docx, .pptx, etc. converted via document_engine + deduplication)
         elif ext in {"pdf", "docx", "doc", "pptx", "ppt", "xlsx", "xls", "odt", "rtf", "epub"}:
+            import sqlite3
+            import datetime
+
             backend_dir = Path(__file__).resolve().parent.parent / "backend"
             if str(backend_dir) not in sys.path:
                 sys.path.insert(0, str(backend_dir))
             try:
                 from document_engine import document_engine
-                from db_manager import DBManager
             except ImportError:
                 from backend.document_engine import document_engine
-                from backend.db_manager import DBManager
 
             content_bytes = resolved.read_bytes()
             file_hash = document_engine.compute_sha256(content_bytes)
 
             db_path = Path(__file__).resolve().parent.parent / "database" / "osia_ledger.db"
             db_path.parent.mkdir(parents=True, exist_ok=True)
-            db = DBManager(str(db_path))
 
+            # Lightweight direct sqlite3 lookup avoids re-initializing DBManager + Persona on every read_file call
             cached_doc = None
             try:
-                cached_doc = db.get_document_by_hash(file_hash)
+                with sqlite3.connect(str(db_path), timeout=3.0) as conn:
+                    conn.row_factory = sqlite3.Row
+                    row = conn.execute(
+                        "SELECT location, parser_tier, approx_tokens FROM documents WHERE file_hash = ? LIMIT 1",
+                        (file_hash,),
+                    ).fetchone()
+                    if row is not None:
+                        cached_doc = dict(row)
             except Exception:
                 pass
 
@@ -173,18 +181,30 @@ def read_file(
                 md_filepath.write_text(doc_result.markdown, encoding="utf-8")
 
                 try:
-                    db.save_document(
-                        category="document",
-                        location=str(md_filepath),
-                        summary=doc_result.summary,
-                        context_prompt="Converted via read_file tool",
-                        linked_domain=None,
-                        file_hash=file_hash,
-                        approx_tokens=doc_result.approx_tokens,
-                        excerpt=doc_result.excerpt,
-                        parser_tier=doc_result.parser_tier,
-                        original_filename=resolved.name,
-                    )
+                    ts_now = datetime.datetime.now(datetime.timezone.utc).isoformat()
+                    with sqlite3.connect(str(db_path), timeout=3.0) as conn:
+                        conn.execute(
+                            """
+                            INSERT OR IGNORE INTO documents
+                            (category, location, summary, context_prompt, linked_domain,
+                             file_hash, approx_tokens, excerpt, parser_tier, original_filename, timestamp)
+                            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            """,
+                            (
+                                "document",
+                                str(md_filepath),
+                                doc_result.summary,
+                                "Converted via read_file tool",
+                                None,
+                                file_hash,
+                                doc_result.approx_tokens,
+                                doc_result.excerpt,
+                                doc_result.parser_tier,
+                                resolved.name,
+                                ts_now,
+                            ),
+                        )
+                        conn.commit()
                 except Exception:
                     pass
 
@@ -192,11 +212,6 @@ def read_file(
                 parser_tier = doc_result.parser_tier
                 cached = False
                 approx_tokens = doc_result.approx_tokens
-
-            try:
-                db.close()
-            except Exception:
-                pass
 
             if approx_tokens > 16000 and lines is None:
                 try:
@@ -207,7 +222,7 @@ def read_file(
                 print(f"🔧 [Tool/Implicit] doc_rag_engine.index_document(doc={resolved.name!r}) -> indexed ({len(md_text)} chars)")
                 return {
                     "ok": True,
-                    "content": md_text[:10000],
+                    "content": md_text[:24000],
                     "total_lines": len(md_text.splitlines()),
                     "size": len(md_text),
                     "approx_tokens": approx_tokens,
@@ -225,7 +240,7 @@ def read_file(
             total_lines = len(all_lines)
             content, resolved_range, is_tail = _slice_lines(all_lines, lines, tail)
 
-            MAX_CHARS = 10000
+            MAX_CHARS = 24000
             truncated = False
             if len(content) > MAX_CHARS:
                 content = content[-MAX_CHARS:] if is_tail else content[:MAX_CHARS]
@@ -244,7 +259,7 @@ def read_file(
             if resolved_range is not None:
                 res_doc["line_range"] = resolved_range
             if truncated:
-                res_doc["note"] = "Output truncated at 10,000 chars. Use lines=[start, end] (or negative indices / tail=N) to read specific ranges."
+                res_doc["note"] = "Output truncated at 24,000 chars. Use lines=[start, end] (or negative indices / tail=N) to read specific ranges."
             return res_doc
 
         # Case C: Standard Text/Code/Markdown Files
@@ -256,7 +271,7 @@ def read_file(
 
             content, resolved_range, is_tail = _slice_lines(all_lines, lines, tail)
 
-            MAX_CHARS = 10000
+            MAX_CHARS = 24000
             truncated = False
             if len(content) > MAX_CHARS:
                 content = content[-MAX_CHARS:] if is_tail else content[:MAX_CHARS]

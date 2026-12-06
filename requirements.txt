@@ -11,7 +11,6 @@ python-multipart>=0.0.18
 chromadb>=1.0.0
 llama-cpp-python>=0.3.0
 onnxruntime>=1.20.0
-fastembed>=0.6.0
 numpy>=2.0.0
 transformers>=4.48.0
 tokenizers>=0.21.0
@@ -22,11 +21,11 @@ sentencepiece>=0.2.0
 google-genai>=1.0.0
 groq>=0.15.0
 
-# Document Ingestion (4-Tier Cascade: PyMuPDF4LLM -> pdfplumber -> Docling -> LlamaCloud)
+# Document Ingestion (2-Tier Local: PyMuPDF4LLM / pdfplumber / Native Office / RapidOCR-ONNX -> Cloud: LlamaCloud)
 pymupdf>=1.25.0
 pymupdf4llm>=0.0.20
 pdfplumber>=0.11.0
-docling>=2.0.0
+rapidocr-onnxruntime>=1.4.0
 llama-cloud>=0.1.0
 python-docx>=1.1.0
 python-pptx>=1.0.0

@@ -111,8 +111,10 @@ def find_files(pattern: str, root: str = "global", max_results: int = 20) -> Dic
                             if not p or not os.path.exists(p) or p in seen_matches:
                                 continue
                             inside_root = False
+                            p_norm = os.path.normcase(p)
                             for sr in search_roots:
-                                if p == sr or p.startswith(sr.rstrip(os.sep) + os.sep):
+                                sr_norm = os.path.normcase(sr)
+                                if p_norm == sr_norm or p_norm.startswith(sr_norm.rstrip(os.sep) + os.sep):
                                     inside_root = True
                                     break
                             if not inside_root:
@@ -352,6 +354,7 @@ def grep_files(pattern: str, path: str = "~", include: Optional[str] = None, max
                     return {"matches": [], "count": 0, "truncated": False, "cancelled": True, "error": "Search cancelled by user."}
 
                 if stdout_txt:
+                    rg_line_re = re.compile(r"^([A-Za-z]:[^:]+|[^:]+):(\d+):(.*)$")
                     for line in stdout_txt.splitlines():
                         if not line.strip():
                             continue
@@ -362,27 +365,15 @@ def grep_files(pattern: str, path: str = "~", include: Optional[str] = None, max
                                 l_num = int(head)
                                 txt = tail
                             else:
-                                parts = line.split(":", 2)
-                                if len(parts) >= 3:
-                                    f_val = parts[0]
-                                    try:
-                                        l_num = int(parts[1])
-                                        txt = parts[2]
-                                    except ValueError:
-                                        continue
-                                else:
+                                m_rg = rg_line_re.match(line)
+                                if not m_rg:
                                     continue
+                                f_val, l_num, txt = m_rg.group(1), int(m_rg.group(2)), m_rg.group(3)
                         else:
-                            parts = line.split(":", 2)
-                            if len(parts) >= 3:
-                                f_val = parts[0]
-                                try:
-                                    l_num = int(parts[1])
-                                    txt = parts[2]
-                                except ValueError:
-                                    continue
-                            else:
+                            m_rg = rg_line_re.match(line)
+                            if not m_rg:
                                 continue
+                            f_val, l_num, txt = m_rg.group(1), int(m_rg.group(2)), m_rg.group(3)
 
                         if not _record_match(f_val, l_num, txt) or len(matches) >= max_results:
                             break

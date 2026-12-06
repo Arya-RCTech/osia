@@ -1,0 +1,711 @@
+"""
+llama-server process lifecycle & SSD slot-cache manager for Project OSIA.
+
+Runs mainline / lemonade-sdk/llamacpp-rocm `llama-server` across Windows (ROCm
+HIP gfx103X / Vulkan / CUDA) and Linux (ROCm / Vulkan), with:
+  - Single-slot (`-np 1`) deterministic prefix caching + Flash Attention + q8_0 KV
+  - DirectIO (`--load-mode dio`) on Windows for ~4s cold boots & flat 16 GB RAM
+  - Native speculative MTP (`--spec-type draft-mtp`) for Gemma 4 & Ternary-Bonsai
+  - Automatic Gen 4 SSD `--slot-save-path` save/restore with companion rcache
+    sidecars and LRU disk-budget eviction
+"""
+
+from __future__ import annotations
+
+from collections import deque
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import socket
+import subprocess
+import sys
+import threading
+import time
+from typing import Any
+
+import requests
+
+from model_registry import registry
+
+_PROJECT_ROOT = Path(__file__).resolve().parent.parent
+
+_ACTIVE_PROCESSES: dict[str, subprocess.Popen] = {}
+_PROCESS_LOCKS: dict[str, threading.Lock] = {}
+_STARTING_MODELS: set[str] = set()
+_GLOBAL_LOCK = threading.Lock()
+_SLOT_IO_LOCK = threading.Lock()
+
+# Track which (thread_id, model_id) currently resides in slot 0 per port
+_ACTIVE_SLOT_BY_PORT: dict[int, tuple[int, str]] = {}
+
+_DEFAULT_SLOT_CACHE_MAX_GB = 2.0
+
+
+def resolve_models_dir() -> Path:
+    """Resolve the GGUF models directory (honors OSIA_MODELS_DIR; prefers llm_models/)."""
+    env_dir = os.environ.get("OSIA_MODELS_DIR", "").strip()
+    if env_dir:
+        return Path(env_dir).expanduser().resolve()
+
+    for cand in (
+        _PROJECT_ROOT / "llm_models",
+        _PROJECT_ROOT.parent / "llm_models",
+        _PROJECT_ROOT / "koboldcpp",
+        _PROJECT_ROOT.parent / "koboldcpp",
+    ):
+        if cand.exists():
+            return cand
+    return _PROJECT_ROOT / "llm_models"
+
+
+def resolve_slot_cache_dir() -> Path:
+    """Resolve the Gen 4 SSD slot-save directory for llama-server KV/DeltaNet slots."""
+    env_dir = os.environ.get("OSIA_SLOT_CACHE_DIR", "").strip()
+    slot_dir = Path(env_dir).expanduser().resolve() if env_dir else (_PROJECT_ROOT / "database" / "slot_cache")
+    slot_dir.mkdir(parents=True, exist_ok=True)
+    return slot_dir
+
+
+def resolve_llama_server_executable(platform_str: str | None = None) -> Path | None:
+    """Locate the platform-appropriate llama-server binary."""
+    plat = platform_str or sys.platform
+    env_bin = os.environ.get("OSIA_LLAMA_SERVER_BIN", "").strip()
+    if env_bin:
+        p = Path(env_bin).expanduser()
+        if p.is_file():
+            return p
+
+    models_dir = resolve_models_dir()
+    exe_name = "llama-server.exe" if plat == "win32" else "llama-server"
+    candidates = [
+        _PROJECT_ROOT / "llama_rocm" / exe_name,
+        _PROJECT_ROOT / "llama_server" / exe_name,
+        models_dir / exe_name,
+    ]
+    for cand in candidates:
+        if cand.is_file():
+            return cand
+
+    which_hit = shutil.which(exe_name)
+    if which_hit:
+        return Path(which_hit)
+    return None
+
+
+def is_llama_server_enabled() -> bool:
+    """Return True when llama-server should be used as the active inference backend."""
+    forced = os.environ.get("OSIA_BACKEND", "").strip().lower()
+    if forced == "koboldcpp":
+        return False
+    return resolve_llama_server_executable() is not None
+
+
+def is_port_in_use(port: int) -> bool:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.settimeout(0.08)
+        return s.connect_ex(("127.0.0.1", port)) == 0
+
+
+def _is_llama_server_healthy(port: int) -> bool:
+    try:
+        r = requests.get(f"http://127.0.0.1:{port}/health", timeout=0.6)
+        return r.status_code == 200
+    except Exception:
+        return False
+
+
+def build_llama_server_cmd(
+    model_id: str,
+    executable: Path,
+    model_path: Path,
+    models_dir: Path,
+    cfg: dict[str, Any],
+    slot_cache_dir: Path | None = None,
+    platform_str: str | None = None,
+) -> list[str]:
+    """Build the llama-server CLI command for chat, vision, OCR, or CPU embedding models."""
+    plat = platform_str or sys.platform
+    gpulayers = cfg.get("gpulayers")
+    context_size = cfg.get("max_context_tokens")
+    port = cfg.get("port")
+    gguf = str(cfg.get("gguf_filename") or "")
+
+    is_embed = ("embed" in model_id.lower() or "embed" in gguf.lower())
+    if is_embed:
+        target_layers = gpulayers if gpulayers is not None else 0
+        embed_ctx = str(cfg.get("embeddingsmaxctx", 512))
+        threads = str(cfg.get("threads", 6))
+        pooling = str(cfg.get("pooling", "last"))
+        cmd = [
+            str(executable),
+            "-m", str(model_path),
+            "-ngl", str(target_layers),
+            "--embedding",
+            "--pooling", pooling,
+            "-c", embed_ctx,
+            "-b", embed_ctx,
+            "-ub", embed_ctx,
+            "-t", threads,
+            "-tb", threads,
+            "--host", str(cfg.get("host", "127.0.0.1")),
+            "--port", str(port),
+        ]
+        if plat == "win32":
+            cmd.extend(["--load-mode", "dio"])
+        return cmd
+
+    target_layers = 99 if (gpulayers is None or int(gpulayers) >= 50) else int(gpulayers)
+    cmd = [
+        str(executable),
+        "-m", str(model_path),
+        "-np", "1",
+        "-ngl", str(target_layers),
+        "-c", str(context_size) if context_size else "8192",
+        "--cache-ram", "0",
+        "--ctx-checkpoints", "1",
+        "--host", str(cfg.get("host", "127.0.0.1")),
+        "--port", str(port),
+    ]
+
+    batchsize = cfg.get("batchsize")
+    if batchsize:
+        cmd.extend(["-b", str(batchsize)])
+    ubatchsize = cfg.get("ubatchsize")
+    if ubatchsize:
+        cmd.extend(["-ub", str(ubatchsize)])
+
+    extra_raw = [str(f).strip() for f in (cfg.get("extra_flags") or [])]
+    has_no_fa = "--noflashattention" in extra_raw or cfg.get("flashattention") is False
+    cmd.extend(["-fa", "off" if has_no_fa else "on"])
+
+    quantkv = cfg.get("quantkv")
+    if quantkv:
+        cmd.extend(["-ctk", str(quantkv), "-ctv", str(quantkv)])
+
+    # DirectIO streams GGUF weights from NVMe straight into VRAM without bloating 16 GB Windows RAM
+    if plat == "win32":
+        cmd.extend(["--load-mode", str(cfg.get("load_mode", "dio"))])
+    elif cfg.get("load_mode"):
+        cmd.extend(["--load-mode", str(cfg["load_mode"])])
+
+    if "--noshift" in extra_raw or "--no-context-shift" in extra_raw:
+        cmd.append("--no-context-shift")
+
+    if (
+        "qwen" in model_id.lower()
+        or "gemma" in model_id.lower()
+        or "bonsai" in model_id.lower()
+        or cfg.get("jinja")
+        or cfg.get("jinja_tools")
+    ):
+        cmd.append("--jinja")
+
+    if cfg.get("chat_template_file"):
+        cmd.extend(["--chat-template-file", str(models_dir / cfg["chat_template_file"])])
+
+    if cfg.get("mmproj_filename"):
+        cmd.extend(["--mmproj", str(models_dir / cfg["mmproj_filename"])])
+
+    # Native speculative MTP decoding (external draft model or built-in MTP head)
+    if cfg.get("mtp_filename"):
+        cmd.extend([
+            "--spec-type", "draft-mtp",
+            "-md", str(models_dir / cfg["mtp_filename"]),
+            "-ngld", "99",
+            "--spec-draft-n-max", str(cfg.get("draft_max", 4)),
+        ])
+        if quantkv:
+            cmd.extend(["-ctkd", str(quantkv), "-ctvd", str(quantkv)])
+    elif cfg.get("usemtp"):
+        cmd.extend([
+            "--spec-type", "draft-mtp",
+            "--spec-draft-n-max", str(cfg.get("draft_max", 2)),
+        ])
+
+    if slot_cache_dir is not None and cfg.get("slot_cache") is not False:
+        cmd.extend(["--slot-save-path", str(slot_cache_dir)])
+
+    for flag in cfg.get("llama_extra_flags") or []:
+        cmd.extend(str(flag).split())
+
+    return cmd
+
+
+def _get_model_lock(model_id: str) -> threading.Lock:
+    with _GLOBAL_LOCK:
+        if model_id not in _PROCESS_LOCKS:
+            _PROCESS_LOCKS[model_id] = threading.Lock()
+        return _PROCESS_LOCKS[model_id]
+
+
+def _terminate_proc(proc: subprocess.Popen, model_id: str) -> None:
+    if proc.poll() is not None:
+        return
+    print(f"🛑 Shutting down llama-server instance for {model_id} (PID: {proc.pid})...")
+    if sys.platform == "win32":
+        try:
+            subprocess.run(
+                ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                capture_output=True,
+                timeout=6,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000),
+            )
+            proc.wait(timeout=4)
+            return
+        except Exception:
+            try:
+                proc.kill()
+                proc.wait(timeout=3)
+            except Exception:
+                pass
+    else:
+        proc.terminate()
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait(timeout=3)
+
+
+def _force_free_port(port: int, model_id: str) -> None:
+    if sys.platform == "win32":
+        pids: set[int] = set()
+        try:
+            import psutil
+            for conn in psutil.net_connections(kind="tcp"):
+                if conn.laddr and conn.laddr.port == port and conn.pid:
+                    pids.add(conn.pid)
+        except Exception:
+            pass
+        for pid in pids:
+            try:
+                subprocess.run(
+                    ["taskkill", "/F", "/T", "/PID", str(pid)],
+                    capture_output=True,
+                    timeout=5,
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000),
+                )
+            except Exception:
+                pass
+        if pids:
+            print(f"🧹 Force-cleared port {port} for model {model_id}")
+    else:
+        try:
+            pids_raw = subprocess.check_output(["lsof", "-t", f"-i:{port}"]).decode().strip().split()
+            for pid in pids_raw:
+                subprocess.run(["kill", "-9", pid], check=False)
+            if pids_raw:
+                print(f"🧹 Force-cleared port {port} for model {model_id}")
+        except (subprocess.CalledProcessError, OSError):
+            pass
+    _ACTIVE_SLOT_BY_PORT.pop(port, None)
+
+
+def start_model_async(model_id: str) -> None:
+    """Non-blocking parallel pre-warming of a local llama-server model (deduplicated)."""
+    cfg = registry.get(model_id)
+    if not cfg or cfg.get("provider") not in ("koboldcpp", "llama_server"):
+        return
+    port = cfg.get("port")
+    if not port or is_port_in_use(port):
+        return
+    with _GLOBAL_LOCK:
+        if model_id in _STARTING_MODELS or _PROCESS_LOCKS.get(model_id, threading.Lock()).locked():
+            return
+        _STARTING_MODELS.add(model_id)
+
+    def _bg() -> None:
+        try:
+            print(f"⚡ [llama_server] Parallel pre-warming initiated for {model_id} (port {port})...")
+            ensure_model_running(model_id)
+        finally:
+            with _GLOBAL_LOCK:
+                _STARTING_MODELS.discard(model_id)
+
+    threading.Thread(target=_bg, daemon=True).start()
+
+
+def ensure_model_running(model_id: str) -> bool:
+    """Ensure llama-server is running and healthy for model_id (single GPU model at a time)."""
+    cfg = registry.get(model_id)
+    if not cfg or cfg.get("provider") not in ("koboldcpp", "llama_server"):
+        return True
+
+    port = cfg.get("port")
+    gguf = cfg.get("gguf_filename")
+    if not port or not gguf:
+        print(f"⚠️ [llama_server] Model {model_id} missing port or gguf_filename in models.json")
+        return False
+
+    model_lock = _get_model_lock(model_id)
+    if model_lock.locked():
+        print(f"⏳ [llama_server] Waiting for in-progress startup of {model_id}...")
+
+    with model_lock:
+        if _is_llama_server_healthy(port):
+            return True
+        if is_port_in_use(port):
+            # Port held by stale/unhealthy process
+            _force_free_port(port, model_id)
+            time.sleep(0.4)
+
+        # Single-GPU-model policy: free VRAM held by other GPU models
+        is_embed = ("embed" in model_id.lower() or "embed" in str(gguf).lower())
+        if not is_embed:
+            other_models = [
+                mid for mid, mcfg in registry.all_models().items()
+                if mid != model_id
+                and mcfg.get("provider") in ("koboldcpp", "llama_server")
+                and "embed" not in mid.lower()
+                and "embed" not in str(mcfg.get("gguf_filename", "")).lower()
+            ]
+            killed_any = False
+            for other_id in other_models:
+                other_port = registry.get_port(other_id)
+                if other_id in _ACTIVE_PROCESSES or (other_port and is_port_in_use(other_port)):
+                    print(f"🔄 Freeing VRAM: shutting down active model '{other_id}' before loading '{model_id}'...")
+                    shutdown_model(other_id)
+                    killed_any = True
+            if killed_any:
+                time.sleep(0.8)
+
+        models_dir = resolve_models_dir()
+        executable = resolve_llama_server_executable()
+        model_path = models_dir / gguf
+        if executable is None or not executable.exists():
+            print(f"⚠️ [llama_server] llama-server executable not found (checked llama_rocm/ and {models_dir})")
+            return False
+        if not model_path.exists():
+            print(f"⚠️ [llama_server] Model file not found: {model_path}")
+            return False
+
+        slot_dir = resolve_slot_cache_dir()
+        cmd = build_llama_server_cmd(
+            model_id=model_id,
+            executable=executable,
+            model_path=model_path,
+            models_dir=models_dir,
+            cfg=cfg,
+            slot_cache_dir=slot_dir,
+        )
+        print(f"🚀 Starting llama-server for {model_id} on port {port} | flags: {' '.join(cmd[1:])}")
+
+        popen_kwargs: dict[str, Any] = {
+            "cwd": str(executable.parent),
+            "stdout": subprocess.PIPE,
+            "stderr": subprocess.STDOUT,
+            "text": True,
+            "bufsize": 1,
+            "errors": "replace",
+        }
+        if sys.platform == "win32":
+            popen_kwargs["creationflags"] = (
+                getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+                | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
+            )
+
+        proc = subprocess.Popen(cmd, **popen_kwargs)
+        _ACTIVE_PROCESSES[model_id] = proc
+        _ACTIVE_SLOT_BY_PORT.pop(port, None)
+        recent_lines: deque[str] = deque(maxlen=40)
+
+        def _log_reader(p: subprocess.Popen, m_id: str, buf: deque[str]) -> None:
+            important_keywords = (
+                "rocm0:", "vulkan0:", "cuda0:", "using device",
+                "prompt eval time", "eval time =", "slot ", "kv buffer size",
+                "creating mtp", "error:", "failed", "out of memory",
+            )
+            try:
+                if p.stdout:
+                    for line in p.stdout:
+                        stripped = line.strip()
+                        if not stripped:
+                            continue
+                        buf.append(stripped)
+                        low = stripped.lower()
+                        if any(k in low for k in important_keywords):
+                            # Skip noisy per-tick progress and routine checkpoint rotation lines
+                            if (
+                                "prompt processing, n_tokens" in low
+                                or "tg_3s" in low
+                                or "erasing old context checkpoint" in low
+                            ):
+                                continue
+                            print(f"📊 [llama-server {m_id}] {stripped}")
+            except Exception:
+                pass
+
+        threading.Thread(target=_log_reader, args=(proc, model_id, recent_lines), daemon=True).start()
+
+        start_t = time.perf_counter()
+        while time.perf_counter() - start_t < 90.0:
+            if _is_llama_server_healthy(port):
+                elapsed = time.perf_counter() - start_t
+                print(f"✅ llama-server for {model_id} is now ready on port {port} (took {elapsed:.2f}s).")
+                return True
+            if proc.poll() is not None:
+                print(f"❌ llama-server for {model_id} exited early with code {proc.returncode}.")
+                if recent_lines:
+                    print("   Last llama-server output:\n   " + "\n   ".join(list(recent_lines)[-10:]))
+                _ACTIVE_PROCESSES.pop(model_id, None)
+                return False
+            time.sleep(0.15)
+
+        print(f"❌ Timeout waiting for llama-server {model_id} on port {port}.")
+        shutdown_model(model_id)
+        return False
+
+
+def shutdown_model(model_id: str) -> bool:
+    port = registry.get_port(model_id)
+    proc = _ACTIVE_PROCESSES.pop(model_id, None)
+    if proc is not None:
+        _terminate_proc(proc, model_id)
+    if port:
+        _ACTIVE_SLOT_BY_PORT.pop(port, None)
+        if is_port_in_use(port):
+            _force_free_port(port, model_id)
+    return True
+
+
+def shutdown_all() -> None:
+    for m_id in list(_ACTIVE_PROCESSES.keys()):
+        shutdown_model(m_id)
+    for m_id, cfg in registry.all_models().items():
+        if cfg.get("provider") in ("koboldcpp", "llama_server"):
+            port = cfg.get("port")
+            if port and is_port_in_use(port):
+                _force_free_port(port, m_id)
+
+
+def suspend_gpu_models_for_task(reason: str = "exclusive GPU task") -> list[str]:
+    stopped: list[str] = []
+    for m_id, cfg in registry.all_models().items():
+        if cfg.get("provider") not in ("koboldcpp", "llama_server"):
+            continue
+        gguf = str(cfg.get("gguf_filename", "")).lower()
+        if "embed" in m_id.lower() or "embed" in gguf:
+            continue
+        if cfg.get("gpulayers") == 0:
+            continue
+        port = cfg.get("port")
+        if m_id in _ACTIVE_PROCESSES or (port and is_port_in_use(port)):
+            print(f"🔄 Suspending GPU model '{m_id}' for {reason}...")
+            shutdown_model(m_id)
+            stopped.append(m_id)
+    if stopped:
+        time.sleep(0.8)
+    return stopped
+
+
+def resume_suspended_gpu_models(model_ids: list[str], reason: str = "exclusive GPU task") -> None:
+    if not model_ids:
+        return
+    primary = model_ids[0]
+    print(f"♻️ Auto-reloading suspended GPU model '{primary}' after {reason}...")
+    start_model_async(primary)
+
+
+# ---------------------------------------------------------------------------
+# Automatic SSD Slot Save & Restore (+ Companion rcache Sidecar + LRU Cap)
+# ---------------------------------------------------------------------------
+def _safe_slot_key(thread_id: int, model_id: str) -> str:
+    safe_mid = re.sub(r"[^a-zA-Z0-9._-]+", "_", model_id).strip("_")
+    return f"t{thread_id}_{safe_mid}"
+
+
+def slot_paths(thread_id: int, model_id: str) -> tuple[Path, Path, str]:
+    slot_dir = resolve_slot_cache_dir()
+    stem = _safe_slot_key(thread_id, model_id)
+    bin_name = f"{stem}.bin"
+    return slot_dir / bin_name, slot_dir / f"{stem}.rcache.json", bin_name
+
+
+def get_slot_cache_limit_gb() -> float:
+    """Return configured SSD slot cache limit in GB (env override > settings.json > 2.0 GB)."""
+    env_val = os.environ.get("OSIA_SLOT_CACHE_MAX_GB", "").strip()
+    if env_val:
+        try:
+            return max(0.5, min(12.0, float(env_val)))
+        except ValueError:
+            pass
+    try:
+        from app_settings import app_settings
+        return max(0.5, min(12.0, float(app_settings.get("slot_cache_max_gb", _DEFAULT_SLOT_CACHE_MAX_GB))))
+    except Exception:
+        return _DEFAULT_SLOT_CACHE_MAX_GB
+
+
+def get_slot_cache_stats() -> dict[str, Any]:
+    """Return current SSD slot cache disk usage, file count, and configured max limit."""
+    slot_dir = resolve_slot_cache_dir()
+    bins = [p for p in slot_dir.glob("*.bin") if p.is_file()]
+    sidecars = [p for p in slot_dir.glob("*.rcache.json") if p.is_file()]
+    total_bytes = sum(p.stat().st_size for p in bins) + sum(p.stat().st_size for p in sidecars)
+    return {
+        "used_mb": round(total_bytes / (1024 ** 2), 1),
+        "file_count": len(bins),
+        "max_gb": get_slot_cache_limit_gb(),
+    }
+
+
+def clear_all_slots() -> dict[str, Any]:
+    """Delete all saved SSD slot .bin and .rcache.json files and clear active slot tracking."""
+    slot_dir = resolve_slot_cache_dir()
+    removed = 0
+    with _SLOT_IO_LOCK:
+        for p in list(slot_dir.glob("*.bin")) + list(slot_dir.glob("*.rcache.json")):
+            try:
+                p.unlink(missing_ok=True)
+                removed += 1
+            except OSError:
+                pass
+        _ACTIVE_SLOT_BY_PORT.clear()
+    stats = get_slot_cache_stats()
+    stats["removed_files"] = removed
+    return stats
+
+
+def _enforce_slot_cache_lru(keep_bin: Path | None = None) -> None:
+    """Keep total size of database/slot_cache/ under configured limit (default 2.0 GB)."""
+    max_gb = get_slot_cache_limit_gb()
+    max_bytes = int(max_gb * (1024 ** 3))
+    slot_dir = resolve_slot_cache_dir()
+    bins = [p for p in slot_dir.glob("*.bin") if p.is_file()]
+    total = sum(p.stat().st_size for p in bins)
+    if total <= max_bytes:
+        return
+    # Evict oldest-mtime .bin files first (never evict the file we just saved)
+    bins.sort(key=lambda p: p.stat().st_mtime)
+    for p in bins:
+        if total <= max_bytes:
+            break
+        if keep_bin is not None and p.resolve() == keep_bin.resolve():
+            continue
+        sz = p.stat().st_size
+        sidecar = p.with_name(p.stem + ".rcache.json")
+        try:
+            p.unlink(missing_ok=True)
+            sidecar.unlink(missing_ok=True)
+            total -= sz
+            print(f"🧹 [slot_cache] LRU evicted {p.name} ({sz / (1024 ** 2):.0f} MB)")
+        except OSError:
+            pass
+
+
+def load_slot_rcache_sidecar(thread_id: int, model_id: str) -> dict[str, Any] | None:
+    """Load persisted rcache metadata alongside an SSD slot file (if both exist)."""
+    bin_path, sidecar_path, _ = slot_paths(thread_id, model_id)
+    if not bin_path.exists() or not sidecar_path.exists():
+        return None
+    try:
+        data = json.loads(sidecar_path.read_text(encoding="utf-8"))
+        if isinstance(data, dict) and data.get("model_id") == model_id:
+            if isinstance(data.get("tools_sig"), list):
+                data["tools_sig"] = tuple(data["tools_sig"])
+            return data
+    except Exception:
+        pass
+    return None
+
+
+def restore_slot_if_needed(model_id: str, port: int, thread_id: int | None) -> bool:
+    """Restore matching SSD KV/DeltaNet slot into slot 0 on boot, model switch, or thread switch."""
+    if thread_id is None or not is_llama_server_enabled():
+        return False
+
+    desired = (thread_id, model_id)
+    if _ACTIVE_SLOT_BY_PORT.get(port) == desired:
+        return False
+
+    bin_path, _, bin_name = slot_paths(thread_id, model_id)
+    with _SLOT_IO_LOCK:
+        if _ACTIVE_SLOT_BY_PORT.get(port) == desired:
+            return False
+        if bin_path.exists() and bin_path.stat().st_size > 1024:
+            t0 = time.perf_counter()
+            try:
+                r = requests.post(
+                    f"http://127.0.0.1:{port}/slots/0?action=restore",
+                    json={"filename": bin_name},
+                    timeout=30.0,
+                )
+                if r.status_code == 200:
+                    info = r.json()
+                    n_rest = info.get("n_restored", 0)
+                    ms = (info.get("timings") or {}).get("restore_ms") or ((time.perf_counter() - t0) * 1000.0)
+                    _ACTIVE_SLOT_BY_PORT[port] = desired
+                    try:
+                        os.utime(bin_path, None)
+                    except OSError:
+                        pass
+                    print(f"⚡ [slot_cache] Restored {bin_name} ({n_rest} tokens in {ms:.0f} ms)")
+                    return True
+            except Exception as e:
+                print(f"⚠️ [slot_cache] Restore failed for {bin_name}: {e}")
+
+        # Switching threads on an already-warm model with no saved slot: erase stale slot 0
+        if port in _ACTIVE_SLOT_BY_PORT:
+            try:
+                requests.post(f"http://127.0.0.1:{port}/slots/0?action=erase", timeout=5.0)
+            except Exception:
+                pass
+        _ACTIVE_SLOT_BY_PORT[port] = desired
+        return False
+
+
+def save_slot_async(
+    model_id: str,
+    port: int,
+    thread_id: int | None,
+    rcache_payload: dict[str, Any] | None = None,
+) -> None:
+    """Persist slot 0 KV/DeltaNet state to Gen 4 SSD asynchronously after a completed turn."""
+    if thread_id is None or not is_llama_server_enabled():
+        return
+    bin_path, sidecar_path, bin_name = slot_paths(thread_id, model_id)
+
+    def _worker() -> None:
+        with _SLOT_IO_LOCK:
+            if not _is_llama_server_healthy(port):
+                return
+            t0 = time.perf_counter()
+            try:
+                r = requests.post(
+                    f"http://127.0.0.1:{port}/slots/0?action=save",
+                    json={"filename": bin_name},
+                    timeout=30.0,
+                )
+                if r.status_code == 200:
+                    _ACTIVE_SLOT_BY_PORT[port] = (thread_id, model_id)
+                    if rcache_payload is not None:
+                        serializable = dict(rcache_payload)
+                        if isinstance(serializable.get("tools_sig"), tuple):
+                            serializable["tools_sig"] = list(serializable["tools_sig"])
+                        tmp = sidecar_path.with_suffix(".json.tmp")
+                        tmp.write_text(json.dumps(serializable), encoding="utf-8")
+                        os.replace(tmp, sidecar_path)
+                    sz_mb = bin_path.stat().st_size / (1024 ** 2) if bin_path.exists() else 0.0
+                    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+                    print(f"💾 [slot_cache] Saved {bin_name} ({sz_mb:.0f} MB in {elapsed_ms:.0f} ms)")
+                    _enforce_slot_cache_lru(keep_bin=bin_path)
+            except Exception as e:
+                print(f"⚠️ [slot_cache] Save failed for {bin_name}: {e}")
+
+    threading.Thread(target=_worker, daemon=True).start()
+
+
+def delete_thread_slots(thread_id: int) -> None:
+    """Remove all saved SSD slot files belonging to a deleted thread."""
+    slot_dir = resolve_slot_cache_dir()
+    prefix = f"t{thread_id}_"
+    for p in slot_dir.glob(f"{prefix}*"):
+        try:
+            p.unlink(missing_ok=True)
+        except OSError:
+            pass
+    for port, active in list(_ACTIVE_SLOT_BY_PORT.items()):
+        if active[0] == thread_id:
+            _ACTIVE_SLOT_BY_PORT.pop(port, None)

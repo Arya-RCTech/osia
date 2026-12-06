@@ -64,7 +64,7 @@ class TestModelRegistryAccessors:
 
     def test_provider_for_returns_valid_provider(self, registry):
         """provider_for() must return one of the known provider strings."""
-        valid_providers = {"groq", "google", "koboldcpp", "ollama", "nvidia"}
+        valid_providers = {"groq", "google", "koboldcpp", "llama_server", "ollama", "nvidia"}
         for model_id in registry.all_models():
             provider = registry.provider_for(model_id)
             assert provider in valid_providers, \
@@ -113,7 +113,7 @@ class TestConfigConsistency:
 
     def test_for_api_includes_all_models(self, registry):
         """for_api() must include 'auto' and every non-internal model in all_models()."""
-        hidden = {"Embedder", "gemini-3.5-flash-lite", "openai/gpt-oss-120b"}
+        hidden = {"Embedder", "Unlimited-OCR", "gemini-3.5-flash-lite", "openai/gpt-oss-120b"}
         api_list = registry.for_api()
         api_ids = {entry["id"] for entry in api_list}
         all_ids = set(registry.all_models().keys())
@@ -208,7 +208,7 @@ class TestThinkingManagerGuard:
         from thinking_manager import apply_thinking_config_koboldcpp
 
         for model_id, cfg in registry.all_models().items():
-            if cfg.get("provider") != "koboldcpp" or not cfg.get("supports_thinking"):
+            if cfg.get("provider") not in ("llama_server", "koboldcpp") or not cfg.get("supports_thinking"):
                 continue
 
             kwargs: dict[str, Any] = {"temperature": 1.0}
@@ -223,7 +223,7 @@ class TestThinkingManagerGuard:
         from thinking_manager import apply_thinking_config_koboldcpp
 
         for model_id, cfg in registry.all_models().items():
-            if cfg.get("provider") != "koboldcpp" or cfg.get("supports_thinking"):
+            if cfg.get("provider") not in ("llama_server", "koboldcpp") or cfg.get("supports_thinking"):
                 continue
 
             kwargs: dict[str, Any] = {"temperature": 1.0}

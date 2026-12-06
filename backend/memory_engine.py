@@ -489,27 +489,47 @@ def classify_domain_from_vector(query_vector: np.ndarray | list[float] | None) -
     return best_domain
 
 
+def _is_low_ram_windows() -> bool:
+    """Return True on Windows <= 18 GiB RAM (or when OSIA_LOW_RAM=1)."""
+    if os.environ.get("OSIA_LOW_RAM", "").strip() == "1":
+        return True
+    if os.name != "nt":
+        return False
+    try:
+        import psutil  # type: ignore[import-untyped]
+        return psutil.virtual_memory().total <= (18 * 1024 ** 3)
+    except Exception:
+        return True
+
+
 class _LlamaCppGgufEmbedder:
     """In-process llama-cpp-python Qwen3-Embedding-0.6B-Q8_0.gguf CPU embedder with true batching."""
 
     def __init__(self):
         from llama_cpp import Llama
+        from kobold_manager import resolve_kobold_dir
 
         t0 = time.perf_counter()
         self.use_gpu = False
-        osia_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-        gguf_path = os.path.join(osia_root, "koboldcpp", GGUF_EMBED_FILENAME)
+        kobold_dir = resolve_kobold_dir()
+        gguf_path = str(kobold_dir / GGUF_EMBED_FILENAME)
         if not os.path.exists(gguf_path):
             raise FileNotFoundError(f"GGUF embedding model not found: {gguf_path}")
+
+        low_ram = _is_low_ram_windows()
+        n_ctx = 1024 if low_ram else 2048
+        n_batch = 1024 if low_ram else 2048
+        self._max_batch_chars = 3200 if low_ram else 6000
 
         n_threads = min(6, max(1, (os.cpu_count() or 4) // 2))
         self.llm: Any = Llama(
             model_path=gguf_path,
             embedding=True,
             n_gpu_layers=0,
-            n_ctx=2048,
-            n_batch=2048,
+            n_ctx=n_ctx,
+            n_batch=n_batch,
             n_ubatch=GGUF_EMBED_CTX,
+            use_mmap=True,
             flash_attn=True,
             n_threads=n_threads,
             n_threads_batch=n_threads,
@@ -517,7 +537,7 @@ class _LlamaCppGgufEmbedder:
         )
         print(
             f"✅ In-process GGUF Embedder loaded ({GGUF_EMBED_FILENAME}, CPU, "
-            f"ctx=2048/ub=512, flash_attn=True, threads={n_threads}) in {time.perf_counter() - t0:.2f}s"
+            f"ctx={n_ctx}/ub=512, flash_attn=True, threads={n_threads}) in {time.perf_counter() - t0:.2f}s"
         )
 
     def shutdown(self) -> None:
@@ -553,7 +573,7 @@ class _LlamaCppGgufEmbedder:
         if not texts:
             return []
         max_items = max(1, min(batch_size or ONNX_EMBED_MICRO_BATCH, 8))
-        max_batch_chars = 6000  # ~1500 tokens, safely inside n_ctx=2048
+        max_batch_chars = getattr(self, "_max_batch_chars", 6000)  # safely inside n_ctx
         results: list[np.ndarray] = []
 
         batch: list[str] = []
@@ -594,6 +614,8 @@ class _KoboldGgufEmbedder:
         import atexit
         import subprocess
         import requests
+        from kobold_manager import resolve_kobold_dir, resolve_kobold_executable
+        import llama_server_manager
 
         t0 = time.perf_counter()
         self.use_gpu = use_gpu
@@ -602,14 +624,8 @@ class _KoboldGgufEmbedder:
         self.session = requests.Session()
         self.proc = None
 
-        osia_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-        kobold_dir = os.path.join(osia_root, "koboldcpp")
-        exe_name = "koboldcpp.exe" if os.name == "nt" else "koboldcpp-linux-x64-nocuda"
-        kobold_exe = os.path.join(kobold_dir, exe_name)
-        gguf_path = os.path.join(kobold_dir, GGUF_EMBED_FILENAME)
-
-        if not os.path.exists(kobold_exe):
-            raise FileNotFoundError(f"KoboldCpp executable not found: {kobold_exe}")
+        models_dir = resolve_kobold_dir()
+        gguf_path = str(models_dir / GGUF_EMBED_FILENAME)
         if not os.path.exists(gguf_path):
             raise FileNotFoundError(f"GGUF embedding model not found: {gguf_path}")
 
@@ -618,44 +634,89 @@ class _KoboldGgufEmbedder:
             print(f"✅ GGUF Embedder reusing existing server on port {port}")
             return
 
-        if use_gpu:
-            cmd = [
-                kobold_exe,
-                "--nomodel",
-                "--embeddingsmodel", gguf_path,
-                "--embeddingsgpu",
-                "--usevulkan",
-                "--gpulayers", "99",
-                "--embeddingsmaxctx", str(GGUF_EMBED_CTX),
-                "--port", str(port),
-                "--quiet",
-            ]
-        else:
-            cmd = [
-                kobold_exe,
-                "--nomodel",
-                "--embeddingsmodel", gguf_path,
-                "--gpulayers", "0",
-                "--threads", "4",
-                "--blasthreads", "4",
-                "--blasbatchsize", "512",
-                "--contextsize", str(GGUF_EMBED_CTX),
-                "--embeddingsmaxctx", str(GGUF_EMBED_CTX),
-                "--port", str(port),
-                "--quiet",
-            ]
+        llama_exe = (
+            llama_server_manager.resolve_llama_server_executable()
+            if llama_server_manager.is_llama_server_enabled()
+            else None
+        )
+        popen_kwargs: dict[str, Any] = {
+            "stdout": subprocess.DEVNULL,
+            "stderr": subprocess.DEVNULL,
+        }
 
-        self.proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        if llama_exe is not None and llama_exe.is_file():
+            # Primary: llama-server CPU (or GPU) embedding worker on port 5003
+            cmd = [
+                str(llama_exe),
+                "-m", gguf_path,
+                "-ngl", "99" if use_gpu else "0",
+                "--embedding",
+                "--pooling", "last",
+                "-c", str(GGUF_EMBED_CTX),
+                "-b", str(GGUF_EMBED_CTX),
+                "-ub", str(GGUF_EMBED_CTX),
+                "-t", "6",
+                "-tb", "6",
+                "--host", "127.0.0.1",
+                "--port", str(port),
+            ]
+            if os.name == "nt":
+                cmd.extend(["--load-mode", "dio"])
+            popen_kwargs["cwd"] = str(llama_exe.parent)
+            backend_tag = "llama-server"
+        else:
+            # Legacy KoboldCpp fallback
+            kobold_exe_path = resolve_kobold_executable(models_dir)
+            if kobold_exe_path is None or not kobold_exe_path.exists():
+                raise FileNotFoundError(f"Neither llama-server nor KoboldCpp found for embedder in {models_dir}")
+            kobold_exe = str(kobold_exe_path)
+            if use_gpu:
+                cmd = [
+                    kobold_exe,
+                    "--nomodel",
+                    "--embeddingsmodel", gguf_path,
+                    "--embeddingsgpu",
+                    "--usevulkan",
+                    "--gpulayers", "99",
+                    "--embeddingsmaxctx", str(GGUF_EMBED_CTX),
+                    "--port", str(port),
+                    "--quiet",
+                ]
+            else:
+                cmd = [
+                    kobold_exe,
+                    "--nomodel",
+                    "--embeddingsmodel", gguf_path,
+                    "--gpulayers", "0",
+                    "--threads", "6",
+                    "--blasthreads", "6",
+                    "--blasbatchsize", "512",
+                    "--contextsize", str(GGUF_EMBED_CTX),
+                    "--embeddingsmaxctx", str(GGUF_EMBED_CTX),
+                    "--port", str(port),
+                    "--quiet",
+                ]
+            if os.name == "nt":
+                cmd.extend(["--usedirectio", "--skiplauncher", "--singleinstance", "--host", "127.0.0.1"])
+            backend_tag = "koboldcpp"
+
+        if os.name == "nt":
+            popen_kwargs["creationflags"] = (
+                getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+                | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
+            )
+
+        self.proc = subprocess.Popen(cmd, **popen_kwargs)
         atexit.register(self.shutdown)
 
         for _ in range(90):
             if self._is_healthy():
-                mode = "Vulkan GPU" if use_gpu else "CPU (ctx=512)"
+                mode = f"{backend_tag} {'GPU' if use_gpu else 'CPU (ctx=512)'}"
                 print(f"✅ GGUF Embedder loaded ({GGUF_EMBED_FILENAME}, {mode}) in {time.perf_counter() - t0:.2f}s")
                 return
             if self.proc.poll() is not None:
-                raise RuntimeError(f"GGUF Embedder exited early with code {self.proc.returncode}")
-            time.sleep(0.5)
+                raise RuntimeError(f"GGUF Embedder ({backend_tag}) exited early with code {self.proc.returncode}")
+            time.sleep(0.25)
 
         self.shutdown()
         raise RuntimeError(f"GGUF Embedder startup timed out on port {port}")
@@ -671,14 +732,29 @@ class _KoboldGgufEmbedder:
         return False
 
     def shutdown(self) -> None:
+        import subprocess
         proc = self.proc
         self.proc = None
         if proc is not None and proc.poll() is None:
-            proc.terminate()
-            try:
-                proc.wait(timeout=4)
-            except Exception:
-                proc.kill()
+            if os.name == "nt":
+                try:
+                    subprocess.run(
+                        ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000),
+                        timeout=5,
+                    )
+                except Exception:
+                    pass
+                if proc.poll() is None:
+                    proc.kill()
+            else:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=4)
+                except Exception:
+                    proc.kill()
 
     @staticmethod
     def _l2_normalize(vec: np.ndarray) -> np.ndarray:
@@ -690,7 +766,9 @@ class _KoboldGgufEmbedder:
 
     def embed_one(self, text: str) -> np.ndarray:
         """Embed a single already-prefixed string with context-overflow fallback."""
-        candidate = text or " "
+        # Cap upfront to ~1200 chars (~300 tokens) so long creative prompts don't overflow
+        # ctx=512 and trigger 2-3x slow CPU retry-shrinks on port 5003.
+        candidate = (text or " ")[:1200]
         for _ in range(4):
             resp = self.session.post(self.url, json={"input": candidate}, timeout=30)
             if resp.status_code == 200:
@@ -710,16 +788,58 @@ class _KoboldGgufEmbedder:
         return [self.embed_one(t) for t in texts]
 
 
+_SKIP_INPROC_MARKER = os.path.join(
+    os.path.dirname(os.path.dirname(__file__)), "database", ".skip_inproc_llama_cpp"
+)
+_QUERY_EMBED_LRU: dict[str, np.ndarray] = {}
+_QUERY_EMBED_LRU_LOCK = threading.Lock()
+_QUERY_EMBED_LRU_MAX = 256
+
+
+def _should_skip_inproc_llama_cpp() -> bool:
+    if os.name != "nt":
+        return False
+    return os.path.exists(_SKIP_INPROC_MARKER)
+
+
+def _mark_skip_inproc_llama_cpp(reason: str) -> None:
+    try:
+        os.makedirs(os.path.dirname(_SKIP_INPROC_MARKER), exist_ok=True)
+        with open(_SKIP_INPROC_MARKER, "w", encoding="utf-8") as f:
+            f.write(reason[:200])
+    except OSError:
+        pass
+
+
 def _get_shared_onnx_embedder(use_gpu: bool = False) -> _LlamaCppGgufEmbedder | _KoboldGgufEmbedder:
     global _SHARED_ONNX_EMBEDDER
     with _ONNX_LOCK:
         if _SHARED_ONNX_EMBEDDER is None or (use_gpu and not _SHARED_ONNX_EMBEDDER.use_gpu):
             if _SHARED_ONNX_EMBEDDER is not None:
                 _SHARED_ONNX_EMBEDDER.shutdown()
+            skip_inproc_windows = (
+                os.name == "nt"
+                and os.environ.get("OSIA_EMBED_BACKEND", "").strip().lower() != "llama_cpp"
+                and _should_skip_inproc_llama_cpp()
+            )
             if use_gpu:
                 _SHARED_ONNX_EMBEDDER = _KoboldGgufEmbedder(use_gpu=True)
+            elif (
+                os.environ.get("OSIA_EMBED_BACKEND", "").strip().lower() == "koboldcpp"
+                or skip_inproc_windows
+            ):
+                _SHARED_ONNX_EMBEDDER = _KoboldGgufEmbedder(use_gpu=False)
             else:
-                _SHARED_ONNX_EMBEDDER = _LlamaCppGgufEmbedder()
+                try:
+                    _SHARED_ONNX_EMBEDDER = _LlamaCppGgufEmbedder()
+                except (ImportError, OSError, RuntimeError) as exc:
+                    if os.name == "nt":
+                        _mark_skip_inproc_llama_cpp(str(exc))
+                    print(
+                        f"⚠️ [MemoryEngine] In-process llama-cpp-python unavailable ({exc}); "
+                        "falling back to KoboldCpp CPU embedder on port 5003."
+                    )
+                    _SHARED_ONNX_EMBEDDER = _KoboldGgufEmbedder(use_gpu=False)
         return _SHARED_ONNX_EMBEDDER
 
 
@@ -747,16 +867,39 @@ def embed_texts_onnx(
             if query_instruction
             else QWEN3_QUERY_PREFIX
         )
+        max_chars = 512
     else:
         prefix = ""
-    prefixed = [prefix + (t[:MemoryEngine.MAX_EMBED_CHARS] if t else "") for t in texts]
-    unique_sorted = sorted(dict.fromkeys(prefixed), key=len)
+        max_chars = MemoryEngine.MAX_EMBED_CHARS
+    prefixed = [prefix + (t[:max_chars] if t else "") for t in texts]
+
+    # Fast-path LRU cache so ModelRouter and RAG never embed the same query twice on CPU
+    cached_map: dict[str, np.ndarray] = {}
+    missing: list[str] = []
+    with _QUERY_EMBED_LRU_LOCK:
+        for p in dict.fromkeys(prefixed):
+            hit = _QUERY_EMBED_LRU.get(p)
+            if hit is not None:
+                cached_map[p] = hit
+            else:
+                missing.append(p)
+
+    if not missing:
+        return [cached_map[t] for t in prefixed]
+
+    unique_sorted = sorted(missing, key=len)
 
     def _run():
         embedder = _get_shared_onnx_embedder(use_gpu=use_gpu)
         vecs = embedder.embed_batch(unique_sorted, batch_size=batch_size)
-        emb_map = dict(zip(unique_sorted, vecs))
-        return [emb_map[t] for t in prefixed if t in emb_map]
+        fresh_map = dict(zip(unique_sorted, vecs))
+        with _QUERY_EMBED_LRU_LOCK:
+            for k, v in fresh_map.items():
+                _QUERY_EMBED_LRU[k] = v
+                while len(_QUERY_EMBED_LRU) > _QUERY_EMBED_LRU_MAX:
+                    _QUERY_EMBED_LRU.pop(next(iter(_QUERY_EMBED_LRU)))
+        merged = {**cached_map, **fresh_map}
+        return [merged[t] for t in prefixed if t in merged]
 
     return _ONNX_POOL.submit(_run).result()
 

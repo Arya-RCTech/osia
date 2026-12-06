@@ -203,8 +203,27 @@ class ContextEngine:
         if routing_result.thinking_enabled:
             thinking = True
 
-        # --- Early parallel pre-warm for local KoboldCpp target ---
-        if registry.provider_for(resolved_model) == "koboldcpp":
+        # Guard against sending actual image attachments to a model without vision (--mmproj)
+        has_image_attachments = bool(
+            images and any(
+                isinstance(a, str) and not a.split("?")[0].startswith("/attachments/documents/")
+                for a in images
+            )
+        )
+        if has_image_attachments and not registry.is_multimodal(resolved_model):
+            vision_fallback = next(
+                (mid for mid in ("gemma-4-12b-qat", "gemini-3.8-flash", "gemma-4-31b-it") if registry.is_multimodal(mid)),
+                None,
+            )
+            if vision_fallback:
+                print(f"🖼️ [context_engine] '{resolved_model}' has no vision/mmproj — auto-routing image turn to '{vision_fallback}'.")
+                resolved_model = vision_fallback
+            else:
+                msg = f"Model '{resolved_model}' does not support image attachments (no mmproj configured)."
+                return msg, {"latency": 0, "thread_name": None, "warning": msg}
+
+        # --- Early parallel pre-warm for local target ---
+        if registry.provider_for(resolved_model) in ("llama_server", "koboldcpp"):
             import kobold_manager
             kobold_manager.start_model_async(resolved_model)
 
@@ -236,15 +255,25 @@ class ContextEngine:
 
         sticky_packs = self.state.get_sticky_tool_packs()
         tool_names = self.current_persona.get("tools", ["memory_query", "web_search", "eval_math", "music_control", "music_library"])
-        fresh_packs = tool_registry.resolve_active_tool_packs(
-            user_message, routing_result.prompt_type, tool_names,
-            sticky_packs=[], has_active_doc=has_active_doc
-        )
-        active_packs = tool_registry.resolve_active_tool_packs(
-            user_message, routing_result.prompt_type, tool_names,
-            sticky_packs=sticky_packs, has_active_doc=has_active_doc
-        )
-        active_tool_names = tool_registry.get_tools_for_packs(active_packs, tool_names)
+        if registry.provider_for(resolved_model) in ("llama_server", "koboldcpp") and tool_names:
+            # Pin full invariant toolset on local KoboldCpp so Token 0 never mutates across turns
+            from tools.tool_registry import CANONICAL_PACK_ORDER
+            fresh_packs = []
+            active_packs = list(CANONICAL_PACK_ORDER)
+            active_tool_names = [
+                t for t in tool_registry.get_tools_for_packs(active_packs, tool_names)
+                if t != "search_tools"
+            ]
+        else:
+            fresh_packs = tool_registry.resolve_active_tool_packs(
+                user_message, routing_result.prompt_type, tool_names,
+                sticky_packs=[], has_active_doc=has_active_doc
+            )
+            active_packs = tool_registry.resolve_active_tool_packs(
+                user_message, routing_result.prompt_type, tool_names,
+                sticky_packs=sticky_packs, has_active_doc=has_active_doc
+            )
+            active_tool_names = tool_registry.get_tools_for_packs(active_packs, tool_names)
         tools = tool_registry.get_schemas(active_tool_names) if active_tool_names else None
         schema_tokens = tool_registry.estimate_schemas_tokens(tools, self.state.memory.count_tokens)
 
@@ -284,7 +313,7 @@ class ContextEngine:
         for try_idx, try_model in enumerate(models_to_try):
             resolved_model = try_model
             display_name = registry.get(resolved_model).get("display_name", resolved_model)
-            is_kobold = (registry.provider_for(resolved_model) == "koboldcpp")
+            is_kobold = registry.provider_for(resolved_model) in ("llama_server", "koboldcpp")
             sent_tools_in_turn = False
             added_limit_nudge = False
             current_messages = copy.deepcopy(messages)
@@ -545,7 +574,7 @@ class ContextEngine:
                     if thread_name: self.rename_thread(self.current_thread_id, thread_name)
                     self.save_interaction(original_user_msg, user_visible_response, internal_note_content, attachments=images)
 
-                    out_toks = dispatch_manager.count_tokens(raw_response, resolved_model)
+                    out_toks = dispatch_manager.count_tokens(str(raw_response), resolved_model)
                     dispatch_manager.record_usage(resolved_model, prompt_tokens_est + out_toks)
 
                     self.state.record_turn_tool_activity(
@@ -603,8 +632,27 @@ class ContextEngine:
 
         print(f"⏱️ [context_engine.py] routing finished at: {time.perf_counter() - t_ctx_start:.3f}s")
 
-        # --- Early parallel pre-warm for local KoboldCpp target ---
-        if registry.provider_for(resolved_model) == "koboldcpp":
+        # Guard against sending actual image attachments to a model without vision (--mmproj)
+        has_image_attachments = bool(
+            images and any(
+                isinstance(a, str) and not a.split("?")[0].startswith("/attachments/documents/")
+                for a in images
+            )
+        )
+        if has_image_attachments and not registry.is_multimodal(resolved_model):
+            vision_fallback = next(
+                (mid for mid in ("gemma-4-12b-qat", "gemini-3.8-flash", "gemma-4-31b-it") if registry.is_multimodal(mid)),
+                None,
+            )
+            if vision_fallback:
+                print(f"🖼️ [context_engine] '{resolved_model}' has no vision/mmproj — auto-routing image turn to '{vision_fallback}'.")
+                resolved_model = vision_fallback
+            else:
+                yield {"type": "error", "error": f"Model '{resolved_model}' does not support image attachments (no mmproj configured)."}
+                return
+
+        # --- Early parallel pre-warm for local target ---
+        if registry.provider_for(resolved_model) in ("llama_server", "koboldcpp"):
             import kobold_manager
             kobold_manager.start_model_async(resolved_model)
 
@@ -637,15 +685,25 @@ class ContextEngine:
 
         sticky_packs = self.state.get_sticky_tool_packs()
         tool_names = self.current_persona.get("tools", ["memory_query", "web_search", "eval_math", "music_control", "music_library"])
-        fresh_packs = tool_registry.resolve_active_tool_packs(
-            user_message, routing_result.prompt_type, tool_names,
-            sticky_packs=[], has_active_doc=has_active_doc
-        )
-        active_packs = tool_registry.resolve_active_tool_packs(
-            user_message, routing_result.prompt_type, tool_names,
-            sticky_packs=sticky_packs, has_active_doc=has_active_doc
-        )
-        active_tool_names = tool_registry.get_tools_for_packs(active_packs, tool_names)
+        if registry.provider_for(resolved_model) in ("llama_server", "koboldcpp") and tool_names:
+            # Pin full invariant toolset on local KoboldCpp so Token 0 never mutates across turns
+            from tools.tool_registry import CANONICAL_PACK_ORDER
+            fresh_packs = []
+            active_packs = list(CANONICAL_PACK_ORDER)
+            active_tool_names = [
+                t for t in tool_registry.get_tools_for_packs(active_packs, tool_names)
+                if t != "search_tools"
+            ]
+        else:
+            fresh_packs = tool_registry.resolve_active_tool_packs(
+                user_message, routing_result.prompt_type, tool_names,
+                sticky_packs=[], has_active_doc=has_active_doc
+            )
+            active_packs = tool_registry.resolve_active_tool_packs(
+                user_message, routing_result.prompt_type, tool_names,
+                sticky_packs=sticky_packs, has_active_doc=has_active_doc
+            )
+            active_tool_names = tool_registry.get_tools_for_packs(active_packs, tool_names)
         tools = tool_registry.get_schemas(active_tool_names) if active_tool_names else None
         schema_tokens = tool_registry.estimate_schemas_tokens(tools, self.state.memory.count_tokens)
         print(f"⏱️ [context_engine.py] tools fetched at: {time.perf_counter() - t_ctx_start:.3f}s (packs={active_packs}, tools={active_tool_names}, schema_tokens={schema_tokens})")
@@ -745,11 +803,12 @@ class ContextEngine:
                 }
 
             has_error = False
-            is_kobold = (registry.provider_for(resolved_model) == "koboldcpp")
+            is_kobold = registry.provider_for(resolved_model) in ("llama_server", "koboldcpp")
             model_cfg = registry.get(resolved_model)
-            is_recurrent_kobold = bool(
-                is_kobold and ("bonsai" in resolved_model.lower() or model_cfg.get("recurrent_prefix_cache"))
-            )
+            # Enable immutable prefix caching for ALL local KoboldCpp models (Gemma 4 + Bonsai)
+            # so prior user turns never shrink when RAG/scratchpad changes, and toggling Think
+            # or running multi-step tool calls never invalidates the prefix.
+            is_recurrent_kobold = bool(is_kobold and model_cfg.get("recurrent_prefix_cache", True))
             current_messages = copy.deepcopy(messages)
             current_tools_sig = tuple(active_tool_names)
             if (
@@ -759,21 +818,74 @@ class ContextEngine:
                 and hasattr(self.state, "get_recurrent_prefix_cache")
             ):
                 rcache = self.state.get_recurrent_prefix_cache(self.state.current_thread_id)
+                if not rcache or rcache.get("model_id") != resolved_model:
+                    try:
+                        import llama_server_manager
+                        if llama_server_manager.is_llama_server_enabled():
+                            disk_rcache = llama_server_manager.load_slot_rcache_sidecar(
+                                self.state.current_thread_id, resolved_model
+                            )
+                            if disk_rcache:
+                                rcache = disk_rcache
+                    except Exception:
+                        pass
                 if (
                     rcache
                     and rcache.get("model_id") == resolved_model
                     and rcache.get("system") == current_messages[0].get("content")
-                    and rcache.get("thinking") == thinking
                     and rcache.get("tools_sig") == current_tools_sig
-                    and len(rcache.get("messages", [])) < 36
+                    and len(rcache.get("messages", [])) < 120
                 ):
-                    cached_msgs = rcache["messages"]
-                    cached_toks = sum(
-                        self.state.memory.count_tokens(extract_message_text(m))
-                        for m in cached_msgs
-                    )
-                    if cached_toks + schema_tokens < 20000:
-                        current_messages = [current_messages[0]] + copy.deepcopy(cached_msgs) + [current_messages[-1]]
+                    cached_msgs = list(rcache["messages"])
+                    # Append any intervening cross-model turns persisted in SQLite after this
+                    # model's slot was saved so switching models mid-thread never drops history!
+                    delta_msgs: list[dict] = []
+                    saved_msg_id = rcache.get("last_db_msg_id")
+                    skip_stale_legacy = False
+                    try:
+                        conn = getattr(getattr(self.state, "db", None), "conn", None)
+                        if conn is not None:
+                            if isinstance(saved_msg_id, int):
+                                rows = conn.execute(
+                                    "SELECT role, content FROM chat_history WHERE thread_id = ? AND id > ? ORDER BY id ASC",
+                                    (self.state.current_thread_id, saved_msg_id),
+                                ).fetchall()
+                                for r_role, r_content in rows:
+                                    role_str = "assistant" if r_role in ("assistant", "model") else "user"
+                                    text_val = str(r_content or "")
+                                    if role_str == "assistant":
+                                        text_val = re.sub(
+                                            r"<think>.*?</think>|<\|channel>thought.*?<channel\|>|<(?:internal_)?scratchpad>.*?</(?:internal_)?scratchpad>",
+                                            "",
+                                            text_val,
+                                            flags=re.DOTALL | re.IGNORECASE,
+                                        ).strip()
+                                    delta_msgs.append({"role": role_str, "content": text_val})
+                                if delta_msgs:
+                                    print(
+                                        f"🔄 [slot_cache] Appended {len(delta_msgs)} intervening cross-model "
+                                        f"message(s) after restored prefix for {resolved_model}"
+                                    )
+                            else:
+                                # Legacy sidecar from before last_db_msg_id tracking: skip if DB moved ahead
+                                cur_max = conn.execute(
+                                    "SELECT COALESCE(MAX(id), 0) FROM chat_history WHERE thread_id = ?",
+                                    (self.state.current_thread_id,),
+                                ).fetchone()
+                                if cur_max and cur_max[0] > 0 and len(cached_msgs) < len(self.state.active_session):
+                                    skip_stale_legacy = True
+                    except Exception:
+                        pass
+
+                    if not skip_stale_legacy:
+                        combined_prefix = copy.deepcopy(cached_msgs) + delta_msgs
+                        cached_toks = sum(
+                            self.state.memory.count_tokens(extract_message_text(m))
+                            for m in combined_prefix
+                        )
+                        if cached_toks + schema_tokens < 24000:
+                            current_messages = [current_messages[0]] + combined_prefix + [current_messages[-1]]
+            setattr(self.transport, "_active_thread_id", self.state.current_thread_id)
             iteration = 0
             MAX_TOOL_ITERATIONS = 26  # 25 tool-calling iterations + 1 synthesis-only pass
             seen_tool_calls = set()
@@ -856,17 +968,53 @@ class ContextEngine:
                                     ).strip()
                                     final_reasoning = "\n".join(m.strip() for m in r_matches if m.strip())
                                     final_asst_msg: dict = {"role": "assistant", "content": clean_raw}
-                                    if thinking and final_reasoning:
+                                    # Always preserve emitted reasoning_content for prefix-stable recurrent models
+                                    # (even when UI thinking toggle is off, e.g. Bonsai thinking_level='medium')
+                                    if final_reasoning:
                                         final_asst_msg["reasoning_content"] = final_reasoning
                                     if hasattr(self.state, "set_recurrent_prefix_cache"):
+                                        cached_turn_msgs = copy.deepcopy(current_messages[1:]) + [final_asst_msg]
+                                        sys_text = str(current_messages[0].get("content", ""))
+                                        last_db_msg_id: int | None = None
+                                        try:
+                                            conn = getattr(getattr(self.state, "db", None), "conn", None)
+                                            if conn is not None:
+                                                row = conn.execute(
+                                                    "SELECT COALESCE(MAX(id), 0) FROM chat_history WHERE thread_id = ?",
+                                                    (self.state.current_thread_id,),
+                                                ).fetchone()
+                                                if row is not None:
+                                                    last_db_msg_id = int(row[0])
+                                        except Exception:
+                                            pass
                                         self.state.set_recurrent_prefix_cache(
                                             self.state.current_thread_id,
                                             resolved_model,
-                                            str(current_messages[0].get("content", "")),
-                                            copy.deepcopy(current_messages[1:]) + [final_asst_msg],
+                                            sys_text,
+                                            cached_turn_msgs,
                                             thinking,
                                             tools_sig=current_tools_sig,
+                                            last_db_msg_id=last_db_msg_id,
                                         )
+                                        try:
+                                            import llama_server_manager
+                                            port = registry.get_port(resolved_model)
+                                            if port and llama_server_manager.is_llama_server_enabled():
+                                                llama_server_manager.save_slot_async(
+                                                    resolved_model,
+                                                    port,
+                                                    self.state.current_thread_id,
+                                                    rcache_payload={
+                                                        "model_id": resolved_model,
+                                                        "system": sys_text,
+                                                        "messages": cached_turn_msgs,
+                                                        "thinking": thinking,
+                                                        "tools_sig": list(current_tools_sig),
+                                                        "last_db_msg_id": last_db_msg_id,
+                                                    },
+                                                )
+                                        except Exception:
+                                            pass
                                 elif hasattr(self.state, "clear_recurrent_prefix_cache"):
                                     self.state.clear_recurrent_prefix_cache(self.state.current_thread_id)
                                 # Inject routing info into done event
@@ -1066,7 +1214,7 @@ class ContextEngine:
                     "content": clean_assistant_content,
                     "tool_calls": assistant_tool_calls,
                 }
-                if thinking and assistant_reasoning:
+                if assistant_reasoning:
                     assistant_msg["reasoning_content"] = assistant_reasoning
                 current_messages.append(assistant_msg)
 

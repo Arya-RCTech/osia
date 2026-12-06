@@ -24,7 +24,7 @@ from onnx_reranker import OnnxCrossEncoderReranker, get_doc_reranker, rerank_tex
 
 
 def _get_process_rss_mb() -> float:
-    """Return current process resident set size (VmRSS) in MiB on Linux."""
+    """Return current process resident set size (VmRSS) in MiB cross-platform."""
     status_path = Path("/proc/self/status")
     if status_path.exists():
         for line in status_path.read_text(encoding="utf-8").splitlines():
@@ -32,7 +32,11 @@ def _get_process_rss_mb() -> float:
                 parts = line.split()
                 if len(parts) >= 2 and parts[1].isdigit():
                     return int(parts[1]) / 1024.0
-    return 0.0
+    try:
+        import psutil  # type: ignore[import-untyped]
+        return psutil.Process().memory_info().rss / (1024.0 * 1024.0)
+    except Exception:
+        return 0.0
 
 
 class _FakeMemoryEngine:

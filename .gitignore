@@ -15,6 +15,7 @@ venv/
 !.env.example
 
 # Personal data, databases & runtime logs
+user_profile.json
 database/
 *.db
 *.db-journal
@@ -28,11 +29,12 @@ osia_console_dump.log
 *.bin
 *.onnx
 hf_cache/
-koboldcpp/*
-!koboldcpp/*.jinja
-!koboldcpp/README.md
+llm_models/*
+!llm_models/*.jinja
+!llm_models/README.md
 backend/*_embeddings_cache.json
 backend/seed_embeddings_cache.json
+llama_rocm/
 
 # Benchmarks: keep scripts & Graphs/, ignore raw datasets/results/caches
 benchmarks/results/
@@ -48,6 +50,7 @@ flutter_ui/.dart_tool/
 flutter_ui/.flutter-plugins
 flutter_ui/.flutter-plugins-dependencies
 flutter_ui/linux/flutter/ephemeral/
+flutter_ui/windows/
 flutter_ui/windows/flutter/ephemeral/
 flutter_ui/macos/Flutter/ephemeral/
 OSIA.desktop
@@ -57,3 +60,14 @@ OSIA.desktop
 .idea/
 .DS_Store
 Thumbs.db
+commit-log-0.6-to-0.8.txt
+physics_challenge.txt
+Noisy_file.pdf
+windows_issues.pdf
+
+# Legacy/temp migration scripts
+backend/migrate_vector_store.py
+backend/migrate_v1.py
+backend/reindex_qwen3_vectors.py
+backend/reembed_history.py
+

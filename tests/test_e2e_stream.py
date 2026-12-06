@@ -9,7 +9,7 @@ import time
 
 BASE_URL = "http://127.0.0.1:8000"
 
-def test_stream(model_id, message="Say hello in 3 words."):
+def run_stream_check(model_id, message="Say hello in 3 words."):
     print(f"\n{'='*60}")
     print(f"[E2E] Testing model: {model_id}")
     print(f"[E2E] Message: {message}")
@@ -91,7 +91,7 @@ if __name__ == "__main__":
     # Test both local models
     results = {}
     for model in ["qwen3.5:4b", "gemma4:12b"]:
-        results[model] = test_stream(model)
+        results[model] = run_stream_check(model)
 
     print(f"\n\n{'='*60}")
     print("FINAL RESULTS:")

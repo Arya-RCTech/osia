@@ -298,6 +298,261 @@ class HardwareMonitor:
         except Exception:
             return None
 
+    @staticmethod
+    def _read_windows_system_vram_used_bytes() -> int | None:
+        """Read system-wide dedicated GPU VRAM usage (bytes) via Win32 PDH performance counters."""
+        if platform.system() != "Windows":
+            return None
+        try:
+            import ctypes
+            from ctypes import wintypes
+
+            pdh = ctypes.WinDLL("pdh.dll")
+            PDH_FMT_LARGE = 0x00000400
+            PDH_MORE_DATA = 0x800007D2
+
+            class PDH_FMT_COUNTERVALUE(ctypes.Structure):
+                _fields_ = [
+                    ("CStatus", wintypes.DWORD),
+                    ("largeValue", ctypes.c_longlong),
+                ]
+
+            class PDH_FMT_COUNTERVALUE_ITEM_W(ctypes.Structure):
+                _fields_ = [
+                    ("szName", wintypes.LPWSTR),
+                    ("FmtValue", PDH_FMT_COUNTERVALUE),
+                ]
+
+            query = ctypes.c_void_p()
+            if pdh.PdhOpenQueryW(None, 0, ctypes.byref(query)) != 0:
+                return None
+            try:
+                counter = ctypes.c_void_p()
+                path = r"\GPU Adapter Memory(*)\Dedicated Usage"
+                if pdh.PdhAddEnglishCounterW(query, path, 0, ctypes.byref(counter)) != 0:
+                    return None
+                if pdh.PdhCollectQueryData(query) != 0:
+                    return None
+                buf_size = wintypes.DWORD(0)
+                item_count = wintypes.DWORD(0)
+                rc = pdh.PdhGetFormattedCounterArrayW(
+                    counter, PDH_FMT_LARGE, ctypes.byref(buf_size), ctypes.byref(item_count), None
+                )
+                if (rc & 0xFFFFFFFF) != PDH_MORE_DATA or buf_size.value == 0:
+                    return None
+                buf = (ctypes.c_byte * buf_size.value)()
+                rc = pdh.PdhGetFormattedCounterArrayW(
+                    counter, PDH_FMT_LARGE, ctypes.byref(buf_size), ctypes.byref(item_count), buf
+                )
+                if rc != 0:
+                    return None
+                items = ctypes.cast(buf, ctypes.POINTER(PDH_FMT_COUNTERVALUE_ITEM_W))
+                max_val = 0
+                for i in range(item_count.value):
+                    val = int(items[i].FmtValue.largeValue)
+                    if val > max_val:
+                        max_val = val
+                return max_val
+            finally:
+                pdh.PdhCloseQuery(query)
+        except Exception:
+            return None
+
+    @staticmethod
+    def _read_windows_amd_adl() -> tuple[float | None, float | None]:
+        """Query AMD Adrenalin ADL2 (atiadlxx.dll) for (gpu_util_percent, gpu_hotspot_temp_c)."""
+        if platform.system() != "Windows":
+            return None, None
+        try:
+            import ctypes
+
+            adl = ctypes.WinDLL("atiadlxx.dll")
+            alloc_type = ctypes.CFUNCTYPE(ctypes.c_void_p, ctypes.c_int)
+            alloc_refs: list[Any] = []
+
+            def _adl_malloc(size: int) -> int:
+                buf = ctypes.create_string_buffer(size)
+                alloc_refs.append(buf)
+                return ctypes.addressof(buf)
+
+            alloc_cb = alloc_type(_adl_malloc)
+            ctx = ctypes.c_void_p()
+            if adl.ADL2_Main_Control_Create(alloc_cb, 1, ctypes.byref(ctx)) != 0 or not ctx:
+                return None, None
+            try:
+                class AdapterInfo(ctypes.Structure):
+                    _fields_ = [
+                        ("iSize", ctypes.c_int), ("iAdapterIndex", ctypes.c_int),
+                        ("strUDID", ctypes.c_char * 256), ("iBusNumber", ctypes.c_int),
+                        ("iDeviceNumber", ctypes.c_int), ("iFunctionNumber", ctypes.c_int),
+                        ("iVendorID", ctypes.c_int), ("strAdapterName", ctypes.c_char * 256),
+                        ("strDisplayName", ctypes.c_char * 256), ("iPresent", ctypes.c_int),
+                        ("iExist", ctypes.c_int), ("strDriverPath", ctypes.c_char * 256),
+                        ("strDriverPathExt", ctypes.c_char * 256), ("strPNPString", ctypes.c_char * 256),
+                        ("iOSDisplayIndex", ctypes.c_int),
+                    ]
+
+                class ADLPMLogDataOutput(ctypes.Structure):
+                    _fields_ = [("size", ctypes.c_int), ("sensors", (ctypes.c_int * 2) * 256)]
+
+                num = ctypes.c_int(0)
+                if adl.ADL2_Adapter_NumberOfAdapters_Get(ctx, ctypes.byref(num)) != 0 or num.value <= 0:
+                    return None, None
+                arr = (AdapterInfo * num.value)()
+                if adl.ADL2_Adapter_AdapterInfo_Get(ctx, arr, ctypes.sizeof(arr)) != 0:
+                    return None, None
+
+                for i in range(num.value):
+                    if arr[i].iVendorID != 1002:
+                        continue
+                    out = ADLPMLogDataOutput()
+                    if adl.ADL2_New_QueryPMLogData_Get(ctx, arr[i].iAdapterIndex, ctypes.byref(out)) == 0:
+                        # ADL_PMLOG_INFO_ACTIVITY_GFX = 19, ADL_PMLOG_TEMPERATURE_HOTSPOT = 27
+                        util_val = float(out.sensors[19][1]) if out.sensors[19][0] else None
+                        hotspot_val = float(out.sensors[27][1]) if out.sensors[27][0] else None
+                        if util_val is not None or hotspot_val is not None:
+                            return (
+                                round(max(0.0, min(100.0, util_val)), 1) if util_val is not None else None,
+                                round(hotspot_val, 1) if hotspot_val is not None else None,
+                            )
+                return None, None
+            finally:
+                adl.ADL2_Main_Control_Destroy(ctx)
+        except Exception:
+            return None, None
+
+    @classmethod
+    def _read_windows_gpu(cls) -> dict[str, Any] | None:
+        """Query Windows DXGI (total VRAM + vendor) + PDH (system-wide dedicated VRAM used)."""
+        if platform.system() != "Windows":
+            return None
+        try:
+            import ctypes
+            from ctypes import wintypes
+
+            class GUID(ctypes.Structure):
+                _fields_ = [
+                    ("Data1", wintypes.DWORD),
+                    ("Data2", wintypes.WORD),
+                    ("Data3", wintypes.WORD),
+                    ("Data4", ctypes.c_ubyte * 8),
+                ]
+
+            def _guid(s: str) -> GUID:
+                import uuid
+                return GUID.from_buffer_copy(uuid.UUID(s).bytes_le)
+
+            class LUID(ctypes.Structure):
+                _fields_ = [("LowPart", wintypes.DWORD), ("HighPart", ctypes.c_long)]
+
+            class DXGI_ADAPTER_DESC1(ctypes.Structure):
+                _fields_ = [
+                    ("Description", ctypes.c_wchar * 128),
+                    ("VendorId", ctypes.c_uint32),
+                    ("DeviceId", ctypes.c_uint32),
+                    ("SubSysId", ctypes.c_uint32),
+                    ("Revision", ctypes.c_uint32),
+                    ("DedicatedVideoMemory", ctypes.c_size_t),
+                    ("DedicatedSystemMemory", ctypes.c_size_t),
+                    ("SharedSystemMemory", ctypes.c_size_t),
+                    ("AdapterLuid", LUID),
+                    ("Flags", ctypes.c_uint32),
+                ]
+
+            class DXGI_QUERY_VIDEO_MEMORY_INFO(ctypes.Structure):
+                _fields_ = [
+                    ("Budget", ctypes.c_uint64),
+                    ("CurrentUsage", ctypes.c_uint64),
+                    ("AvailableForReservation", ctypes.c_uint64),
+                    ("CurrentReservation", ctypes.c_uint64),
+                ]
+
+            dxgi = ctypes.WinDLL("dxgi.dll")
+            iid_factory1 = _guid("770aae78-f26f-4dba-a829-253c83d1b387")
+            iid_adapter3 = _guid("645967A4-1392-4310-A798-8053CE3E93FD")
+
+            create_factory1 = dxgi.CreateDXGIFactory1
+            create_factory1.argtypes = [ctypes.POINTER(GUID), ctypes.POINTER(ctypes.c_void_p)]
+            create_factory1.restype = ctypes.HRESULT
+
+            factory = ctypes.c_void_p()
+            if create_factory1(ctypes.byref(iid_factory1), ctypes.byref(factory)) != 0 or not factory:
+                return None
+
+            def _vtable_fn(obj_ptr: ctypes.c_void_p, index: int, restype, *argtypes):
+                vtbl = ctypes.cast(obj_ptr, ctypes.POINTER(ctypes.POINTER(ctypes.c_void_p))).contents
+                return ctypes.cast(vtbl[index], ctypes.WINFUNCTYPE(restype, ctypes.c_void_p, *argtypes))
+
+            release_fn = lambda p: _vtable_fn(p, 2, ctypes.c_ulong)(p) if p else 0
+            enum_adapters1 = _vtable_fn(factory, 12, ctypes.c_int32, ctypes.c_uint, ctypes.POINTER(ctypes.c_void_p))
+
+            vendor_map = {0x1002: "amd", 0x10DE: "nvidia", 0x8086: "intel"}
+            best: tuple[int, dict[str, Any]] | None = None
+
+            try:
+                idx = 0
+                while True:
+                    adapter1 = ctypes.c_void_p()
+                    hr = enum_adapters1(factory, idx, ctypes.byref(adapter1))
+                    idx += 1
+                    if hr != 0 or not adapter1:
+                        break
+                    try:
+                        get_desc1 = _vtable_fn(adapter1, 10, ctypes.c_int32, ctypes.POINTER(DXGI_ADAPTER_DESC1))
+                        desc = DXGI_ADAPTER_DESC1()
+                        if get_desc1(adapter1, ctypes.byref(desc)) != 0:
+                            continue
+                        if desc.Flags & 2:  # DXGI_ADAPTER_FLAG_SOFTWARE
+                            continue
+                        total_bytes = int(desc.DedicatedVideoMemory)
+                        if total_bytes <= 0:
+                            continue
+
+                        used_bytes: int | None = cls._read_windows_system_vram_used_bytes()
+                        if used_bytes is None:
+                            qi = _vtable_fn(adapter1, 0, ctypes.c_int32, ctypes.POINTER(GUID), ctypes.POINTER(ctypes.c_void_p))
+                            adapter3 = ctypes.c_void_p()
+                            if qi(adapter1, ctypes.byref(iid_adapter3), ctypes.byref(adapter3)) == 0 and adapter3:
+                                try:
+                                    qvmi = _vtable_fn(
+                                        adapter3, 14, ctypes.c_int32, ctypes.c_uint32, ctypes.c_uint32, ctypes.POINTER(DXGI_QUERY_VIDEO_MEMORY_INFO)
+                                    )
+                                    mem_info = DXGI_QUERY_VIDEO_MEMORY_INFO()
+                                    if qvmi(adapter3, 0, 0, ctypes.byref(mem_info)) == 0:
+                                        used_bytes = int(mem_info.CurrentUsage)
+                                finally:
+                                    release_fn(adapter3)
+
+                        total_gb = round(total_bytes / _BYTES_PER_GIB, 2)
+                        used_gb = round(used_bytes / _BYTES_PER_GIB, 2) if used_bytes is not None else None
+                        pct = round(100.0 * used_bytes / total_bytes, 1) if used_bytes is not None else None
+                        vendor = vendor_map.get(int(desc.VendorId), "dxgi")
+                        cand = {
+                            "gpu_vendor": vendor,
+                            "gpu_util_percent": None,
+                            "gpu_vram_used_gb": used_gb,
+                            "gpu_vram_total_gb": total_gb,
+                            "gpu_vram_percent": pct,
+                            "gpu_hotspot_temp_c": None,
+                        }
+                        if best is None or total_bytes > best[0]:
+                            best = (total_bytes, cand)
+                    finally:
+                        release_fn(adapter1)
+            finally:
+                release_fn(factory)
+
+            if best is None:
+                return None
+            result = best[1]
+            if result.get("gpu_vendor") == "amd":
+                util_pct, hotspot_c = cls._read_windows_amd_adl()
+                result["gpu_util_percent"] = util_pct
+                result["gpu_hotspot_temp_c"] = hotspot_c
+            return result
+        except Exception:
+            return None
+
     def _read_gpu(self) -> dict[str, Any]:
         # On Linux, prefer direct sysfs (fast, zero subprocess overhead) for AMD/Intel,
         # then fall back to NVIDIA pynvml / nvidia-smi.
@@ -308,6 +563,10 @@ class HardwareMonitor:
         nv_gpu = self._read_nvidia_gpu()
         if nv_gpu is not None:
             return nv_gpu
+        if platform.system() == "Windows":
+            win_gpu = self._read_windows_gpu()
+            if win_gpu is not None:
+                return win_gpu
         return {
             "gpu_vendor": None,
             "gpu_util_percent": None,

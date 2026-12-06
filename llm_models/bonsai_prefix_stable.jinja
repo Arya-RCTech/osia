@@ -123,8 +123,17 @@
                 {%- if tool_call.arguments is defined and tool_call.arguments != '' %}
                     {%- for args_name, args_value in tool_call.arguments|items %}
                         {{- '<parameter=' + args_name + '>\n' }}
-                        {%- set args_value = args_value | string if args_value is string else args_value | tojson | safe %}
-                        {{- args_value }}
+                        {%- if args_value is string %}
+                            {{- args_value }}
+                        {%- elif args_value is iterable and args_value is not mapping %}
+                            {{- '[' }}
+                            {%- for _el in args_value %}
+                                {{- _el | tojson | safe }}{%- if not loop.last %}{{ ', ' }}{%- endif %}
+                            {%- endfor %}
+                            {{- ']' }}
+                        {%- else %}
+                            {{- args_value | tojson | safe }}
+                        {%- endif %}
                         {{- '\n</parameter>\n' }}
                     {%- endfor %}
                 {%- endif %}

@@ -187,7 +187,7 @@ class StreamProcessor:
             
             print(f"⏱️ [stream_processor.py] Before transport call at: {time.perf_counter() - t_sp_start:.3f}s")
 
-            if provider in ("ollama", "koboldcpp"):
+            if provider in ("ollama", "koboldcpp", "llama_server"):
                 ollama_gen = transport.call_stream(model_id, messages, thinking, tools)
                 async for chunk in ollama_gen:
                     if yielded_length == 0 and len(raw_response) == 0:

@@ -1,5 +1,8 @@
 import datetime
+import os
 import re
+import sys
+from pathlib import Path
 from model_registry import registry
 
 try:
@@ -8,6 +11,19 @@ except ImportError:
     from backend.doc_rag_engine import doc_rag_engine
 
 SAFETY_INPUT_LIMIT = 2500
+
+
+def _build_static_environment_line() -> str:
+    """Build a static, turn-invariant 1-line OS descriptor for <system_context>."""
+    home_dir = str(Path.home())
+    if sys.platform == "win32":
+        return f"Environment: Windows (win32) | Home: {home_dir} | Shell: cmd/PowerShell"
+    if sys.platform == "darwin":
+        return f"Environment: macOS (darwin) | Home: {home_dir} | Shell: zsh/bash"
+    return f"Environment: Linux | Home: {home_dir} | Shell: bash"
+
+
+_STATIC_ENVIRONMENT_LINE = _build_static_environment_line()
 
 class PromptBuilder:
     @staticmethod
@@ -229,12 +245,22 @@ class PromptBuilder:
                 if not rag_doc_map and rag_hash:
                     rag_doc_map = doc_rag_engine.get_document_map(rag_hash)
 
-                prev_doc_summary_str = (
+                doc_summary_block = (
                     f'<previous_document_summary filename="{rag_filename}" mode="indexed_rag">\n'
                     f'[Active Indexed Doc: {rag_filename} | hash: {rag_hash[:12] if rag_hash else ""} | ~{rag_tokens} tokens | ToC: {rag_doc_map or "Available via search_document"}]\n'
                     f'Use `search_document(query, file_hash="{rag_hash}")` to query other sections or compare across parts.\n'
                     f'</previous_document_summary>\n\n'
                 )
+                # Keep messages[0] 100% frozen when a warm local prefix cache is active
+                has_warm_local_prefix = (
+                    registry.provider_for(model_id) in ("llama_server", "koboldcpp")
+                    and hasattr(state, "get_recurrent_prefix_cache")
+                    and bool(state.get_recurrent_prefix_cache(state.current_thread_id))
+                )
+                if has_warm_local_prefix:
+                    rag_injected_context = f"\n\n{doc_summary_block.strip()}"
+                else:
+                    prev_doc_summary_str = doc_summary_block
 
                 # Hybrid Search & Relevance Gate
                 # Skip implicit reranking on stale mounted docs unless the user explicitly references the doc
@@ -308,11 +334,30 @@ class PromptBuilder:
                         else:
                             chunk_blocks.append(body)
                     formatted_chunks = "\n\n---\n\n".join(chunk_blocks)
-                    rag_injected_context = (
+                    rag_injected_context += (
                         f'\n\n<retrieved_document_context filename="{rag_filename}" file_hash="{rag_hash}">\n'
                         f'{formatted_chunks}\n'
                         f'</retrieved_document_context>'
                     )
+
+            # If a warm local prefix cache already contains this verbatim attached file from an
+            # earlier turn, do NOT re-inject the full 3k-8k token file again (prevents 200s+
+            # double/triple prefill heat-soaks and preserves ModelRouter's query-embedding LRU).
+            if verbatim_doc_to_inject and verbatim_doc_to_inject[2] > 0:
+                if (
+                    registry.provider_for(model_id) in ("llama_server", "koboldcpp")
+                    and hasattr(state, "get_recurrent_prefix_cache")
+                ):
+                    _rc = state.get_recurrent_prefix_cache(state.current_thread_id)
+                    if _rc and _rc.get("messages"):
+                        _marker = f'<attached_file name="{verbatim_doc_to_inject[0]}"'
+                        _already_in_prefix = any(
+                            _marker in str(m.get("content", ""))
+                            for m in _rc["messages"]
+                            if m.get("role") == "user"
+                        )
+                        if _already_in_prefix:
+                            verbatim_doc_to_inject = None
 
             # ── 3. Excerpt-Augmented RAG Retrieval ────────────────────────────────
             doc_excerpts = []
@@ -334,19 +379,75 @@ class PromptBuilder:
                     if db_doc and db_doc.get("excerpt"):
                         doc_excerpts.append(db_doc["excerpt"])
 
+            # Apply any deferred rolling summary only when no warm local recurrent prefix cache is active
+            pending_sum = getattr(state, "_pending_summary", None)
+            if isinstance(pending_sum, tuple) and len(pending_sum) == 3:
+                p_tid, p_summary, p_anchor = pending_sum
+                has_warm_rcache = (
+                    hasattr(state, "get_recurrent_prefix_cache")
+                    and bool(state.get_recurrent_prefix_cache(state.current_thread_id))
+                )
+                if p_tid == state.current_thread_id and not has_warm_rcache:
+                    state.rolling_summary = p_summary
+                    state.summary_pointer = max(state.summary_pointer, p_anchor)
+                    if hasattr(state, "history_anchor"):
+                        import state_manager as _sm_pending
+                        max_valid = max(0, len(state.active_session) - _sm_pending.VERBATIM_WINDOW)
+                        state.history_anchor = min(max_valid, max(getattr(state, "history_anchor", 0) or 0, p_anchor))
+                    state._pending_summary = None
+                    state._pending_summary_pointer = 0
+
             rag_query = user_message
             if doc_excerpts:
                 joined_excerpts = "\n---\n".join(doc_excerpts)
                 rag_query = f"{user_message}\n\n[Document Context Excerpt]:\n{joined_excerpts}"
 
-            print(f"⏱️ Starting RAG at: {time.time() - t0:.2f}s (budget={rag_budget}, mmr={max_mmr}, doc_augmented={bool(doc_excerpts)})")
+            # Prevent per-turn RAG bloat on local KoboldCpp models during short casual follow-ups
+            effective_rag_budget = rag_budget
+            is_local_model = registry.provider_for(model_id) in ("llama_server", "koboldcpp")
+            if is_local_model and not doc_excerpts and len(user_message.strip()) < 60:
+                if not re.search(
+                    r"\b(remember|earlier|last\s+time|yesterday|before|history|previous|told\s+you|we\s+talked|my\s+\w+)\b",
+                    user_message,
+                    flags=re.IGNORECASE,
+                ):
+                    effective_rag_budget = min(rag_budget, 250)
+
+            print(f"⏱️ Starting RAG at: {time.time() - t0:.2f}s (budget={effective_rag_budget}, mmr={max_mmr}, doc_augmented={bool(doc_excerpts)})")
             retrieved_context, _ = state.memory.retrieve_packed_context(
                 rag_query,
                 state.db.conn,
-                rag_budget,
+                effective_rag_budget,
                 current_thread_id=state.current_thread_id,
             )
             print(f"⏱️ Finished RAG at: {time.time() - t0:.2f}s")
+
+            # Deduplicate LTM blocks already injected into the active local prefix so idle turns
+            # don't re-append 800 tokens of identical memories turn after turn.
+            if is_local_model and retrieved_context:
+                import hashlib as _hl
+                has_warm_rcache = (
+                    hasattr(state, "get_recurrent_prefix_cache")
+                    and bool(state.get_recurrent_prefix_cache(state.current_thread_id))
+                )
+                ltm_seen_map = getattr(state, "_injected_ltm_hashes", None)
+                if not isinstance(ltm_seen_map, dict):
+                    ltm_seen_map = {}
+                    state._injected_ltm_hashes = ltm_seen_map
+                if not has_warm_rcache:
+                    ltm_seen_map[state.current_thread_id] = set()
+                seen_hashes = ltm_seen_map.setdefault(state.current_thread_id, set())
+
+                novel_blocks: list[str] = []
+                for block in re.split(r"\n{2,}", retrieved_context.strip()):
+                    b_clean = block.strip()
+                    if not b_clean:
+                        continue
+                    bh = _hl.sha1(b_clean.encode("utf-8", errors="ignore")).hexdigest()[:16]
+                    if bh not in seen_hashes:
+                        seen_hashes.add(bh)
+                        novel_blocks.append(b_clean)
+                retrieved_context = "\n\n".join(novel_blocks)
 
             # ── 4. Rolling Summary Background Execution ───────────────────────────
             import state_manager as _sm_mod
@@ -361,8 +462,13 @@ class PromptBuilder:
             )
             stable_index = len(state.active_session) - VERBATIM_WINDOW
             summary_busy = getattr(state, "_summary_busy", False)
-            if not summary_busy and stable_index > state.summary_pointer + MIN_SUMMARY_BATCH:
-                delta_slice = list(state.active_session[state.summary_pointer:stable_index])
+            pending_sum_cur = getattr(state, "_pending_summary", None)
+            if isinstance(pending_sum_cur, tuple) and len(pending_sum_cur) == 3 and pending_sum_cur[0] == state.current_thread_id:
+                effective_summary_ptr = max(state.summary_pointer, int(getattr(state, "_pending_summary_pointer", 0) or 0))
+            else:
+                effective_summary_ptr = state.summary_pointer
+            if not summary_busy and stable_index > effective_summary_ptr + MIN_SUMMARY_BATCH:
+                delta_slice = list(state.active_session[effective_summary_ptr:stable_index])
                 target_thread_id = state.current_thread_id
                 target_anchor = stable_index
                 target_gen = getattr(state, "_summary_generation", 0)
@@ -380,7 +486,15 @@ class PromptBuilder:
                                 or getattr(state, "_summary_generation", 0) != target_gen
                             ):
                                 return
-                            prev_summary = state.rolling_summary
+                            pending_existing = getattr(state, "_pending_summary", None)
+                            if (
+                                isinstance(pending_existing, tuple)
+                                and len(pending_existing) == 3
+                                and pending_existing[0] == target_thread_id
+                            ):
+                                prev_summary = pending_existing[1]
+                            else:
+                                prev_summary = state.rolling_summary
                         new_summary = state.memory.run_delta_summary(
                             delta_slice,
                             prev_summary,
@@ -394,18 +508,30 @@ class PromptBuilder:
                                 and new_summary
                                 and new_summary != prev_summary
                             ):
-                                state.rolling_summary = new_summary
-                                state.summary_pointer = max(state.summary_pointer, target_anchor)
-                                if hasattr(state, "clear_recurrent_prefix_cache"):
-                                    state.clear_recurrent_prefix_cache(target_thread_id)
-                                if hasattr(state, "history_anchor"):
-                                    cur_anchor = (
-                                        state.history_anchor
-                                        if (isinstance(state.history_anchor, int) and not isinstance(state.history_anchor, bool))
-                                        else 0
+                                has_warm_rcache = (
+                                    hasattr(state, "get_recurrent_prefix_cache")
+                                    and bool(state.get_recurrent_prefix_cache(target_thread_id))
+                                )
+                                if has_warm_rcache:
+                                    # Defer prefix mutation AND advance watermark so summariser doesn't re-fire every turn
+                                    state._pending_summary = (target_thread_id, new_summary, target_anchor)
+                                    state._pending_summary_pointer = max(
+                                        int(getattr(state, "_pending_summary_pointer", 0) or 0),
+                                        target_anchor,
                                     )
-                                    max_valid_anchor = max(0, len(state.active_session) - VERBATIM_WINDOW)
-                                    state.history_anchor = min(max_valid_anchor, max(cur_anchor, target_anchor))
+                                else:
+                                    state.rolling_summary = new_summary
+                                    state.summary_pointer = max(state.summary_pointer, target_anchor)
+                                    state._pending_summary = None
+                                    state._pending_summary_pointer = 0
+                                    if hasattr(state, "history_anchor"):
+                                        cur_anchor = (
+                                            state.history_anchor
+                                            if (isinstance(state.history_anchor, int) and not isinstance(state.history_anchor, bool))
+                                            else 0
+                                        )
+                                        max_valid_anchor = max(0, len(state.active_session) - VERBATIM_WINDOW)
+                                        state.history_anchor = min(max_valid_anchor, max(cur_anchor, target_anchor))
                     finally:
                         with state._engine_lock:
                             if getattr(state, "_summary_busy_gen", target_gen) == target_gen:
@@ -471,6 +597,7 @@ Style Rules:
 </system_role>
 
 <system_context>
+{_STATIC_ENVIRONMENT_LINE}
 Profile: {state.user_profile}
 </system_context>
 
@@ -503,7 +630,8 @@ Profile: {state.user_profile}
             if prompt_adaptation:
                 turn_context_parts.append(prompt_adaptation)
             turn_context_parts.append(f"<internal_scratchpad>\n{state.scratchpad}\n</internal_scratchpad>")
-            turn_context_parts.append(f"<long_term_memory>\n{retrieved_context}\n</long_term_memory>")
+            if retrieved_context and retrieved_context.strip():
+                turn_context_parts.append(f"<long_term_memory>\n{retrieved_context}\n</long_term_memory>")
             if msg_count == 0:
                 turn_context_parts.append("""<thread_naming>
 This is the FIRST message in a new conversation thread. You MUST include a short title for this conversation.

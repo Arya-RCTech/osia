@@ -248,7 +248,7 @@ def test_prompt_builder_multi_turn_kv_prefix_preserved(tmp_state, monkeypatch):
 def test_model_registry_onduty_alias():
     assert registry.default_chat_model() == "gemma-4-12b-qat"
     assert registry.get("OnDuty") == registry.get("gemma-4-12b-qat")
-    assert registry.provider_for("OnDuty") == "koboldcpp"
+    assert registry.provider_for("OnDuty") in ("llama_server", "koboldcpp")
     assert registry.get_port("OnDuty") == 5001
 
 

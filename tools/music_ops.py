@@ -264,14 +264,15 @@ class VLCClient:
             return {"running": False, "state": "stopped"}
 
         try:
-            res = self.send_commands(["status", "get_title", "get_time", "get_length"])
+            res = self.send_commands(["status", "is_playing", "get_title", "get_time", "get_length"])
         except OSError as exc:
             return {"running": False, "state": "stopped", "error": str(exc)}
 
         status_raw = res[0] if len(res) > 0 else ""
-        title_raw = res[1] if len(res) > 1 else ""
-        time_raw = res[2] if len(res) > 2 else ""
-        len_raw = res[3] if len(res) > 3 else ""
+        is_playing_raw = res[1].strip() if len(res) > 1 else ""
+        title_raw = res[2] if len(res) > 2 else ""
+        time_raw = res[3] if len(res) > 3 else ""
+        len_raw = res[4] if len(res) > 4 else ""
 
         state = "stopped"
         if re.search(r"\bstate\s+playing\b", status_raw, re.I):
@@ -280,13 +281,31 @@ class VLCClient:
             state = "paused"
         elif re.search(r"\bstate\s+stopped\b", status_raw, re.I):
             state = "stopped"
+        else:
+            # VLC oldrc / Windows rc emits numeric VLC input_state_e:
+            # 1=opening, 2=buffering, 3=playing, 4=paused, 0/5=stopped/ended
+            m_num = re.search(r"\bplay\s+state:\s*(\d+)\b", status_raw, re.I)
+            if m_num:
+                code = int(m_num.group(1))
+                if code in (1, 2, 3):
+                    state = "playing"
+                elif code == 4:
+                    state = "paused"
+                else:
+                    state = "stopped"
+
+        if state == "stopped" and re.search(r"(?:^|\s)1(?:\s|$)", is_playing_raw):
+            state = "playing"
 
         input_path: Optional[str] = None
         m_input = re.search(r"new\s+input:\s*(.+)", status_raw, re.I)
         if m_input:
-            raw_uri = m_input.group(1).strip().rstrip(")")
+            raw_uri = m_input.group(1).strip().rstrip(")").strip()
             if raw_uri.startswith("file://"):
-                input_path = unquote(raw_uri[7:])
+                decoded = unquote(raw_uri[7:]).strip()
+                if sys.platform == "win32" and re.match(r"^/[A-Za-z]:/", decoded):
+                    decoded = decoded[1:]
+                input_path = decoded
             else:
                 input_path = raw_uri
 
@@ -324,6 +343,7 @@ class VLCClient:
             return {"ok": False, "error": "No tracks provided."}
 
         with self._lock:
+            was_running = self.is_running()
             ok, err = self.ensure_running()
             if not ok:
                 return {"ok": False, "error": err or "Could not start VLC."}
@@ -338,14 +358,24 @@ class VLCClient:
                         time.sleep(0.05)
                         self.send_commands([f"enqueue {u}" for u in uris[1:]])
                 else:
-                    st = self.get_status()
-                    existing_pl = self.get_playlist()
-                    if st.get("state") == "stopped" and not existing_pl:
+                    if not was_running:
+                        # Freshly launched empty VLC: auto-start first track, queue the rest
+                        should_autostart = True
+                    else:
+                        st = self.get_status()
+                        existing_pl = self.get_playlist()
+                        should_autostart = (
+                            st.get("state") == "stopped"
+                            and not st.get("title")
+                            and not existing_pl
+                        )
+                    if should_autostart:
                         self.send_command(f"add {uris[0]}")
                         if len(uris) > 1:
                             time.sleep(0.05)
                             self.send_commands([f"enqueue {u}" for u in uris[1:]])
                     else:
+                        # VLC is already playing/paused or has queued tracks: append without interrupting
                         self.send_commands([f"enqueue {u}" for u in uris])
             except OSError as exc:
                 return {"ok": False, "error": f"VLC RC command failed: {exc}"}
@@ -451,9 +481,20 @@ class VLCClient:
             return []
         raw = self.send_command("playlist", read_timeout=0.35)
         items: List[str] = []
+        in_media_library = False
         for line in raw.splitlines():
-            # VLC oldrc playlist lines look like: "| 3 - Track Name (03:45)"
-            m = re.match(r"^\s*[\|\+\-\*\s]*\d+\s*-\s*(.+)$", line)
+            s = line.strip()
+            if not s or s.startswith("+----") or "returned 0" in s.lower():
+                continue
+            if re.match(r"^\|[\-\s\*\d]*Media Library$", s, re.I):
+                in_media_library = True
+                continue
+            if in_media_library:
+                continue
+            if re.match(r"^\|[\-\s\*\d]*Playlist$", s, re.I):
+                continue
+            # Support both numbered ("| 3 - Track Name (03:45)") and unnumbered ("|  - Track Name (03:45)")
+            m = re.match(r"^\|\s*\*?\s*(?:\d+\s*)?-\s*(.+)$", s)
             if m:
                 entry = m.group(1).strip()
                 if entry and entry.lower() not in ("playlist", "media library"):

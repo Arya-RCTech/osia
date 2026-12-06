@@ -31,13 +31,24 @@ def is_cancelled() -> bool:
 
 
 def _terminate_proc(proc: subprocess.Popen) -> None:
-    """Best-effort termination of a subprocess (and its process group on POSIX)."""
+    """Best-effort termination of a subprocess (and its process tree on POSIX & Windows)."""
     try:
         if proc.poll() is not None:
             return
         if os.name == "posix":
             try:
                 os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
+            except Exception:
+                proc.terminate()
+        elif os.name == "nt":
+            try:
+                subprocess.run(
+                    ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000),
+                    timeout=3.0,
+                )
             except Exception:
                 proc.terminate()
         else:
@@ -89,6 +100,11 @@ def run_cancellable_subprocess(
     }
     if os.name == "posix":
         kwargs["start_new_session"] = True
+    elif os.name == "nt":
+        kwargs["creationflags"] = (
+            getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+            | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
+        )
 
     proc = subprocess.Popen(cmd, **kwargs)
     with _proc_lock:

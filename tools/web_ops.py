@@ -39,13 +39,54 @@ _BROWSER_HEADERS = {
 
 _ANTIBOT_SIGNATURES = (
     "enable javascript and cookies to continue",
+    "javascript is disabled",
+    "please enable javascript",
+    "enable javascript to",
     "just a moment...",
     "checking your browser",
     "cf-browser-verification",
+    "attention required! | cloudflare",
+    "cloudflare ray id",
     "access denied",
     "pardon our interruption",
     "please verify you are a human",
+    "verify you are human",
+    "are you a robot",
+    "unusual traffic from your computer",
+    "bot detection",
+    "create a free account to read",
+    "sign up to view the full document",
 )
+
+# Hard-paywall / login-gated homework mills that routinely pollute math/physics
+# searches and return JS/login walls instead of readable problems.
+_LOW_SIGNAL_PAYWALL_DOMAINS: Tuple[str, ...] = (
+    "scribd.com",
+    "chegg.com",
+    "coursehero.com",
+    "studocu.com",
+    "numerade.com",
+    "bartleby.com",
+    "gauthmath.com",
+    "brainly.com",
+    "brainly.in",
+    "quizlet.com",
+    "slideshare.net",
+    "filo.co",
+    "doubtnut.com",
+)
+
+_TRANSIENT_HTTP_STATUSES = {502, 503, 504}
+
+_STOPWORDS = {
+    "a", "an", "and", "are", "as", "at", "be", "been", "by", "can", "could",
+    "do", "does", "for", "from", "get", "give", "has", "have", "how", "i",
+    "in", "into", "is", "it", "its", "me", "more", "most", "my", "need",
+    "of", "on", "or", "please", "find", "show", "some", "that", "the",
+    "their", "there", "these", "this", "to", "us", "want", "was", "we",
+    "what", "when", "where", "which", "who", "why", "will", "with", "would",
+    "you", "your",
+}
 
 _BLOCKED_HOSTNAMES = {
     "localhost",
@@ -71,15 +112,17 @@ class WebTTLCache:
         self._lock = threading.Lock()
         self._store: "OrderedDict[Any, Tuple[float, Any]]" = OrderedDict()
 
-    def get(self, key: Any) -> Optional[Any]:
+    def get(self, key: Any, max_age_seconds: Optional[float] = None) -> Optional[Any]:
         now = time.monotonic()
+        effective_ttl = self.ttl_seconds if max_age_seconds is None else max(0.0, float(max_age_seconds))
         with self._lock:
             entry = self._store.get(key)
             if entry is None:
                 return None
             ts, value = entry
-            if (now - ts) > self.ttl_seconds:
-                self._store.pop(key, None)
+            if (now - ts) > effective_ttl:
+                if max_age_seconds is None:
+                    self._store.pop(key, None)
                 return None
             self._store.move_to_end(key)
             return dict(value) if isinstance(value, dict) else value
@@ -125,6 +168,16 @@ def _get_http_session() -> requests.Session:
 
 
 def _get_tavily_api_key() -> str:
+    try:
+        backend_dir = str(Path(__file__).resolve().parent.parent / "backend")
+        if backend_dir not in sys.path:
+            sys.path.insert(0, backend_dir)
+        from secrets_vault import vault
+        vkey = vault.get_secret("TAVILY_API_KEY")
+        if vkey:
+            return vkey.strip()
+    except Exception:
+        pass
     key = (os.getenv("TAVILY_API_KEY") or "").strip()
     if not key:
         try:
@@ -141,7 +194,12 @@ def _get_tavily_api_key() -> str:
 def _estimate_tokens(text: str) -> int:
     if not text:
         return 0
-    return max(1, len(text) // 4)
+    length = len(text)
+    # Math/LaTeX/code-heavy text tokenizes slightly denser than plain English (~3.5-3.8 chars/tok)
+    dense_chars = sum(text.count(ch) for ch in ("\\", "$", "{", "}", "=", "^", "_"))
+    if length > 80 and (dense_chars / length) > 0.04:
+        return max(1, math.ceil(length / 3.6))
+    return max(1, length // 4)
 
 
 def _strip_surrounding_quotes(text: str) -> str:
@@ -299,11 +357,82 @@ class WebSearchSchema(BaseModel):
 
 
 _COMPLEX_QUERY_RE = re.compile(
-    r"\b(?:math|arithmetic|algebra|calculus|geometry|equation|problem|problems|question|questions|"
-    r"puzzle|olympiad|proof|solve|calculate|compute|benchmark|compare|comparison|explain|tutorial|"
-    r"examples?|exercises?|worksheet|practice|hard|challenging|tricky|step[- ]by[- ]step)\b",
+    r"\b(?:math|mathematics|arithmetic|algebra|calculus|geometry|trigonometry|combinatorics|"
+    r"physics|mechanics|rotational|kinematics|dynamics|thermodynamics|electromagnetism|"
+    r"electrostatics|magnetism|optics|quantum|relativity|waves|fluid|chemistry|stoichiometry|"
+    r"integral|integrals|integration|derivative|derivatives|differential|probability|statistics|"
+    r"equation|equations|problem|problems|question|questions|puzzle|olympiad|putnam|imo|jee|iit|"
+    r"contest|competition|proof|prove|derive|derivation|theorem|lemma|solve|solution|solutions|"
+    r"calculate|compute|benchmark|compare|comparison|explain|tutorial|examples?|exercises?|"
+    r"worksheet|practice|exam|homework|hard|challenging|tricky|step[- ]by[- ]step)\b",
     re.IGNORECASE,
 )
+
+
+def _get_excluded_paywall_domains(query: str) -> List[str]:
+    """Return hard-paywall domains not explicitly referenced in the user's query."""
+    q_lower = (query or "").lower()
+    excluded: List[str] = []
+    for dom in _LOW_SIGNAL_PAYWALL_DOMAINS:
+        base = dom.split(".")[0]
+        if dom not in q_lower and base not in q_lower:
+            excluded.append(dom)
+    return excluded
+
+
+def _is_paywall_url(url: str, excluded_domains: List[str]) -> bool:
+    if not url or not excluded_domains:
+        return False
+    host = _display_domain(url)
+    return any(host == dom or host.endswith("." + dom) for dom in excluded_domains)
+
+
+def _filter_paywall_items(
+    items: List[Dict[str, str]],
+    query: str,
+    max_results: int,
+) -> List[Dict[str, str]]:
+    """Prefer readable non-paywall results while keeping paywall items only as a last resort."""
+    excluded = _get_excluded_paywall_domains(query)
+    if not excluded:
+        return items[:max_results]
+    clean = [it for it in items if not _is_paywall_url(it.get("url", ""), excluded)]
+    if clean:
+        return clean[:max_results]
+    return items[:max_results]
+
+
+def _relax_search_query(query: str) -> Optional[str]:
+    """Simplify an over-constrained/conversational query when initial search yields 0 results."""
+    q = (query or "").strip()
+    if not q:
+        return None
+    # Strip quotes and leading conversational requests
+    q_clean = re.sub(r'["\'`]', " ", q)
+    q_clean = re.sub(
+        r"^(?:can\s+you\s+|could\s+you\s+|please\s+|i\s+want\s+|i\s+need\s+)?"
+        r"(?:find|give|get|show|search(?:\s+for)?)\s+(?:me\s+)?(?:a\s+|an\s+|some\s+)?",
+        "",
+        q_clean,
+        flags=re.IGNORECASE,
+    )
+    tokens = re.findall(r"[a-zA-Z0-9_.\-:]+", q_clean)
+    # Keep site: operators and meaningful non-stopword tokens
+    kept: List[str] = []
+    seen = set()
+    for tok in tokens:
+        tl = tok.lower()
+        if tl in _STOPWORDS or len(tl) <= 1:
+            continue
+        if tl not in seen:
+            seen.add(tl)
+            kept.append(tok)
+    if not kept:
+        return None
+    relaxed = " ".join(kept[:7]).strip()
+    if not relaxed or relaxed.lower() == q.lower():
+        return None
+    return relaxed
 
 
 def _choose_tavily_depth(query: str, requested_depth: Optional[str]) -> str:
@@ -335,41 +464,63 @@ def _search_tier1_tavily(
         "include_answer": "advanced" if search_depth == "advanced" else True,
         "include_raw_content": False,
     }
+    excluded_domains = _get_excluded_paywall_domains(query)
+    if excluded_domains:
+        payload["exclude_domains"] = excluded_domains
     if time_range:
         payload["time_range"] = time_range
 
-    try:
-        resp = _get_http_session().post(
-            "https://api.tavily.com/search",
-            json=payload,
-            timeout=15 if search_depth == "advanced" else 10,
-        )
-        if resp.status_code in (401, 403, 429, 432) or resp.status_code >= 400:
-            logger.warning(
-                "Tavily search HTTP %s for query %r; falling back to DuckDuckGo.",
-                resp.status_code,
-                query,
+    timeout_sec = 15 if search_depth == "advanced" else 10
+    for attempt in range(2):
+        try:
+            resp = _get_http_session().post(
+                "https://api.tavily.com/search",
+                json=payload,
+                timeout=timeout_sec,
             )
+            if resp.status_code in _TRANSIENT_HTTP_STATUSES and attempt == 0:
+                logger.warning(
+                    "Tavily transient HTTP %s for %r; retrying once.",
+                    resp.status_code,
+                    query,
+                )
+                time.sleep(0.5)
+                continue
+            if resp.status_code in (401, 403, 429, 432) or resp.status_code >= 400:
+                logger.warning(
+                    "Tavily search HTTP %s for query %r; falling back to DuckDuckGo.",
+                    resp.status_code,
+                    query,
+                )
+                return None
+            data = resp.json()
+            answer = (data.get("answer") or "").strip() or None
+            raw_results = data.get("results") or []
+            items = [
+                {
+                    "title": str(r.get("title") or "Untitled").strip(),
+                    "url": str(r.get("url") or "").strip(),
+                    "snippet": str(r.get("content") or r.get("snippet") or "").strip(),
+                }
+                for r in raw_results
+                if isinstance(r, dict) and (r.get("url") or r.get("content") or r.get("title"))
+            ]
+            items = _filter_paywall_items(items, query, max_results)
+            if not items and not answer:
+                logger.warning("Tavily search returned empty payload; falling back to DuckDuckGo.")
+                return None
+            return answer, items
+        except (requests.Timeout, requests.ConnectionError) as exc:
+            if attempt == 0:
+                logger.warning("Tavily transient error (%s); retrying once.", exc)
+                time.sleep(0.5)
+                continue
+            logger.warning("Tavily search failed after retry (%s); falling back to DuckDuckGo.", exc)
             return None
-        data = resp.json()
-        answer = (data.get("answer") or "").strip() or None
-        raw_results = data.get("results") or []
-        items = [
-            {
-                "title": str(r.get("title") or "Untitled").strip(),
-                "url": str(r.get("url") or "").strip(),
-                "snippet": str(r.get("content") or r.get("snippet") or "").strip(),
-            }
-            for r in raw_results[:max_results]
-            if isinstance(r, dict) and (r.get("url") or r.get("content") or r.get("title"))
-        ]
-        if not items and not answer:
-            logger.warning("Tavily search returned empty payload; falling back to DuckDuckGo.")
+        except Exception as exc:
+            logger.warning("Tavily search failed (%s); falling back to DuckDuckGo.", exc)
             return None
-        return answer, items
-    except Exception as exc:
-        logger.warning("Tavily search failed (%s); falling back to DuckDuckGo.", exc)
-        return None
+    return None
 
 
 def _search_tier2_ddg(
@@ -399,7 +550,8 @@ def _search_tier2_ddg(
 
     try:
         client = DDGS(timeout=6)
-        kwargs: Dict[str, Any] = {"max_results": max_results}
+        fetch_count = min(12, max_results + 3)
+        kwargs: Dict[str, Any] = {"max_results": fetch_count}
         if tl:
             kwargs["timelimit"] = tl
 
@@ -409,7 +561,7 @@ def _search_tier2_ddg(
             else list(client.text(query, **kwargs))
         )
         items = []
-        for r in raw_items[:max_results]:
+        for r in raw_items[:fetch_count]:
             if not isinstance(r, dict):
                 continue
             title = str(r.get("title") or "Untitled").strip()
@@ -418,6 +570,7 @@ def _search_tier2_ddg(
             if title or url or snippet:
                 items.append({"title": title, "url": url, "snippet": snippet})
 
+        items = _filter_paywall_items(items, query, max_results)
         if not items:
             logger.warning("DuckDuckGo search returned 0 results; falling back to DDG HTML.")
             return None
@@ -477,7 +630,8 @@ def _search_tier3_ddg_html(
         if resp.status_code >= 400:
             logger.warning("DuckDuckGo HTML Lite returned HTTP %s.", resp.status_code)
             return None
-        items = _parse_ddg_html_results(resp.text, max_results)
+        items = _parse_ddg_html_results(resp.text, min(12, max_results + 3))
+        items = _filter_paywall_items(items, query, max_results)
         return items or None
     except Exception as exc:
         logger.warning("DuckDuckGo HTML Lite failed (%s).", exc)
@@ -510,12 +664,48 @@ def _format_search_digest(
     return "\n".join(lines).strip()
 
 
+def _run_search_cascade(
+    query: str,
+    clamped_results: int,
+    topic_norm: str,
+    tr_norm: Optional[str],
+    depth_norm: str,
+) -> Tuple[str, Optional[str], Optional[List[Dict[str, str]]]]:
+    engine_used = ""
+    answer: Optional[str] = None
+    items: Optional[List[Dict[str, str]]] = None
+
+    # Tier 1: Tavily Search API (primary; auto-advanced for complex/math queries)
+    t1 = _search_tier1_tavily(query, clamped_results, topic_norm, tr_norm, search_depth=depth_norm)
+    if t1 is not None:
+        answer, items = t1
+        engine_used = "tavily"
+
+    # Tier 2: DuckDuckGo Search (ddgs)
+    if items is None:
+        t2 = _search_tier2_ddg(query, clamped_results, topic_norm, tr_norm)
+        if t2 is not None:
+            items = t2
+            engine_used = "duckduckgo"
+
+    # Tier 3: DuckDuckGo HTML Lite fallback
+    if items is None:
+        t3 = _search_tier3_ddg_html(query, clamped_results, tr_norm)
+        if t3 is not None:
+            items = t3
+            engine_used = "ddg_html"
+
+    return engine_used, answer, items
+
+
 def web_search(
     query: str,
     max_results: int = 5,
     topic: Literal["general", "news"] = "general",
     time_range: Optional[Literal["day", "week", "month", "year"]] = None,
     search_depth: Optional[Literal["basic", "advanced"]] = None,
+    cache_bust: bool = False,
+    max_age_seconds: Optional[int] = None,
 ) -> Dict[str, Any]:
     """Search the web via a 3-tier cascade (Tavily -> DuckDuckGo -> DDG HTML Lite) with TTL caching."""
     clean_query = _strip_surrounding_quotes(query)
@@ -535,34 +725,29 @@ def web_search(
         tr_norm or "",
         clamped_results,
     )
-    cached = _web_cache.get(cache_key)
-    if cached is not None:
-        cached["cached"] = True
-        return cached
+    if not cache_bust:
+        cached = _web_cache.get(cache_key, max_age_seconds=max_age_seconds)
+        if cached is not None:
+            cached["cached"] = True
+            return cached
 
-    engine_used = ""
-    answer: Optional[str] = None
-    items: Optional[List[Dict[str, str]]] = None
+    effective_query = clean_query
+    relaxed_used: Optional[str] = None
+    engine_used, answer, items = _run_search_cascade(
+        clean_query, clamped_results, topic_norm, tr_norm, depth_norm
+    )
 
-    # Tier 1: Tavily Search API (primary; auto-advanced for complex/math queries)
-    t1 = _search_tier1_tavily(clean_query, clamped_results, topic_norm, tr_norm, search_depth=depth_norm)
-    if t1 is not None:
-        answer, items = t1
-        engine_used = "tavily"
-
-    # Tier 2: DuckDuckGo Search (ddgs)
-    if items is None:
-        t2 = _search_tier2_ddg(clean_query, clamped_results, topic_norm, tr_norm)
-        if t2 is not None:
-            items = t2
-            engine_used = "duckduckgo"
-
-    # Tier 3: DuckDuckGo HTML Lite fallback
-    if items is None:
-        t3 = _search_tier3_ddg_html(clean_query, clamped_results, tr_norm)
-        if t3 is not None:
-            items = t3
-            engine_used = "ddg_html"
+    # Automatic query relaxation if verbose/over-constrained query returned 0 results
+    if not items and not answer:
+        relaxed = _relax_search_query(clean_query)
+        if relaxed:
+            logger.info("Search returned 0 results for %r; retrying with relaxed query %r.", clean_query, relaxed)
+            engine_used, answer, items = _run_search_cascade(
+                relaxed, clamped_results, topic_norm, tr_norm, depth_norm
+            )
+            if items or answer:
+                effective_query = relaxed
+                relaxed_used = relaxed
 
     if not items and not answer:
         return {
@@ -572,27 +757,41 @@ def web_search(
         }
 
     items = items or []
-    digest = _format_search_digest(engine_used, clean_query, answer, items)
-    sources = [
+    structured_items = [
         {
-            "title": item.get("title") or _display_domain(item["url"]),
-            "url": item["url"],
-            "domain": _display_domain(item["url"]),
+            "title": item.get("title") or _display_domain(item.get("url", "")),
+            "url": item.get("url") or "",
+            "domain": _display_domain(item.get("url", "")) if item.get("url") else "",
+            "snippet": re.sub(r"\s+", " ", (item.get("snippet") or "")).strip(),
         }
         for item in items
+    ]
+    digest = _format_search_digest(engine_used, effective_query, answer, items)
+    sources = [
+        {
+            "title": item["title"],
+            "url": item["url"],
+            "domain": item["domain"],
+        }
+        for item in structured_items
         if item.get("url")
     ]
-    result = {
+    result: Dict[str, Any] = {
         "ok": True,
         "engine": engine_used,
         "search_depth": depth_norm if engine_used == "tavily" else "basic",
         "query": clean_query,
         "topic": topic_norm,
-        "result_count": len(items),
+        "result_count": len(structured_items),
         "cached": False,
         "content": digest,
+        "items": structured_items,
         "sources": sources,
     }
+    if answer:
+        result["answer"] = answer
+    if relaxed_used:
+        result["relaxed_query"] = relaxed_used
     _web_cache.set(cache_key, result)
     return dict(result)
 
@@ -630,9 +829,273 @@ def _extract_pdf_bytes(content_bytes: bytes, url: str) -> Optional[str]:
     return (doc_res.markdown or "").strip() or None
 
 
+def _strip_mediawiki_tex_wrapper(tex: str) -> str:
+    s = (tex or "").strip()
+    for prefix in ("{\\displaystyle ", "{\\textstyle ", "{\\scriptstyle "):
+        if s.startswith(prefix) and s.endswith("}"):
+            s = s[len(prefix):-1].strip()
+            break
+    return s
+
+
+def _preserve_math_in_html(html_text: str) -> str:
+    """
+    Rescue MathJax, KaTeX, MathML, and Wikipedia TeX markup into inline ($...$)
+    or display ($$...$$) LaTeX text BEFORE trafilatura / BS4 strips <script> and
+    math containers. Short-circuits immediately on non-math pages.
+    """
+    if not html_text:
+        return html_text
+    if not any(
+        marker in html_text
+        for marker in ("math/tex", "application/x-tex", "mwe-math", "katex", "alttext=")
+    ):
+        return html_text
+
+    try:
+        soup = BeautifulSoup(html_text, "html.parser")
+    except Exception:
+        return html_text
+
+    # 1. MathJax v2: <script type="math/tex"> and <script type="math/tex; mode=display">
+    for sc in list(soup.find_all("script")):
+        sc_type = str(sc.get("type") or "").lower()
+        if "math/tex" not in sc_type:
+            continue
+        tex = (sc.string or sc.get_text() or "").strip()
+        if not tex:
+            sc.decompose()
+            continue
+        is_display = "mode=display" in sc_type
+        delim = "$$" if is_display else "$"
+        sc.replace_with(f" {delim}{tex}{delim} ")
+
+    # Drop duplicate rendered MathJax visual wrappers if MathJax scripts were present
+    for mjx in list(soup.select(".MathJax_Preview, span.MathJax, div.MathJax_Display")):
+        mjx.decompose()
+
+    # 2. KaTeX & MathML <annotation encoding="application/x-tex">
+    for ann in list(soup.find_all("annotation")):
+        enc = str(ann.get("encoding") or "").lower()
+        if "tex" not in enc:
+            continue
+        tex = _strip_mediawiki_tex_wrapper(ann.get_text() or "")
+        if not tex:
+            continue
+        container = (
+            ann.find_parent(class_="katex-display")
+            or ann.find_parent(class_="katex")
+            or ann.find_parent(class_="mwe-math-element")
+            or ann.find_parent("math")
+            or ann
+        )
+        cls_attr = container.get("class") if hasattr(container, "get") else None
+        cls_str = " ".join(cls_attr) if isinstance(cls_attr, list) else (cls_attr or "")
+        is_display = (
+            "katex-display" in cls_str
+            or str(container.get("display") or "").lower() == "block"
+        )
+        delim = "$$" if is_display else "$"
+        container.replace_with(f" {delim}{tex}{delim} ")
+
+    # 3. Wikipedia / MediaWiki <img class="mwe-math-fallback-image-*" alt="...">
+    for img in list(soup.find_all("img")):
+        cls_attr = img.get("class")
+        cls_str = " ".join(cls_attr) if isinstance(cls_attr, list) else (cls_attr or "")
+        if "mwe-math-fallback-image" not in cls_str:
+            continue
+        tex = _strip_mediawiki_tex_wrapper(str(img.get("alt") or ""))
+        if not tex:
+            continue
+        is_display = "display" in cls_str
+        delim = "$$" if is_display else "$"
+        parent_math = img.find_parent(class_="mwe-math-element")
+        target = parent_math if parent_math is not None else img
+        target.replace_with(f" {delim}{tex}{delim} ")
+
+    # 4. Wikipedia Parsoid <math data-mw='{"body":{"extsrc":"..."}}'> and <math alttext="...">
+    import json as json_lib
+
+    for math_el in list(soup.find_all("math")):
+        tex = ""
+        data_mw_raw = math_el.get("data-mw")
+        if isinstance(data_mw_raw, str) and "extsrc" in data_mw_raw:
+            try:
+                mw_obj = json_lib.loads(data_mw_raw)
+                body_obj = mw_obj.get("body") if isinstance(mw_obj, dict) else None
+                if isinstance(body_obj, dict) and isinstance(body_obj.get("extsrc"), str):
+                    tex = _strip_mediawiki_tex_wrapper(body_obj["extsrc"])
+            except Exception:
+                pass
+        if not tex:
+            tex = _strip_mediawiki_tex_wrapper(str(math_el.get("alttext") or ""))
+        if not tex:
+            continue
+        cls_attr = math_el.get("class")
+        cls_str = " ".join(cls_attr) if isinstance(cls_attr, list) else (cls_attr or "")
+        is_display = (
+            str(math_el.get("display") or "").lower() == "block"
+            or "mwe-math-element-block" in cls_str
+        )
+        delim = "$$" if is_display else "$"
+        math_el.replace_with(f" {delim}{tex}{delim} ")
+
+    return str(soup)
+
+
+def _clean_extracted_markdown(markdown_text: str) -> str:
+    """Strip common Jina/Tavily navigation/login boilerplate and empty markdown links."""
+    if not markdown_text:
+        return ""
+    text = markdown_text
+
+    # Remove empty markdown links like [](https://...) and avatar-only image links
+    text = re.sub(r"\[\s*\]\(https?://[^)\s]+\)", "", text)
+    text = re.sub(r"\[!\[Image\s+\d+:[^\]]*\]\([^)]+\)\]\([^)]+\)", "", text)
+    text = re.sub(r"!\[Image\s+\d+:[^\]]*\]\([^)]+\)", "", text)
+
+    # Strip StackExchange / forum login wall headers commonly injected at top of Jina/Tavily output
+    lines = text.splitlines()
+    cleaned_lines: List[str] = []
+    skip_login_block = False
+    for line in lines:
+        s = line.strip()
+        sl = s.lower()
+        if not skip_login_block and (
+            sl.startswith("# **join ")
+            or sl.startswith("by clicking “sign up”, you agree")
+            or sl.startswith('by clicking "sign up", you agree')
+            or sl == "sign up with google"
+        ):
+            skip_login_block = True
+            continue
+        if skip_login_block:
+            if sl.startswith("[skip to main content]") or (s.startswith("# ") and "join " not in sl and sl != "# or"):
+                skip_login_block = False
+                if sl.startswith("[skip to main content]"):
+                    continue
+            else:
+                continue
+        if sl.startswith("[skip to main content]"):
+            continue
+        cleaned_lines.append(line)
+
+    out = "\n".join(cleaned_lines)
+    out = re.sub(r"\n{3,}", "\n\n", out)
+    return out.strip()
+
+
+_STACKEXCHANGE_STANDALONE_SITES = {
+    "stackoverflow.com": "stackoverflow",
+    "mathoverflow.net": "mathoverflow",
+    "superuser.com": "superuser",
+    "serverfault.com": "serverfault",
+    "askubuntu.com": "askubuntu",
+}
+
+
+def _parse_stackexchange_url(url: str) -> Optional[Tuple[str, str]]:
+    """If URL is a StackExchange/StackOverflow question page, return (api_site, question_id)."""
+    parsed = urlparse(url)
+    host = (parsed.hostname or "").lower().lstrip("www.")
+    site: Optional[str] = None
+    if host in _STACKEXCHANGE_STANDALONE_SITES:
+        site = _STACKEXCHANGE_STANDALONE_SITES[host]
+    elif host.endswith(".stackexchange.com"):
+        sub = host[: -len(".stackexchange.com")]
+        if sub and "." not in sub:
+            site = sub
+    if not site:
+        return None
+    m = re.match(r"^/(?:questions|q)/(\d+)(?:/|$)", parsed.path or "")
+    if not m:
+        return None
+    return site, m.group(1)
+
+
+def _fetch_stackexchange_api(target_url: str) -> Optional[str]:
+    """
+    Fast-path Tier 1 extractor for StackExchange Q&A URLs using the public v2.3 API.
+    Returns clean Markdown with full intact LaTeX, zero Cloudflare 403, and zero nav chrome.
+    """
+    parsed_se = _parse_stackexchange_url(target_url)
+    if not parsed_se:
+        return None
+    site, qid = parsed_se
+
+    try:
+        sess = _get_http_session()
+        q_resp = sess.get(
+            f"https://api.stackexchange.com/2.3/questions/{qid}",
+            params={"site": site, "filter": "withbody"},
+            headers={"Accept": "application/json", "User-Agent": _DEFAULT_USER_AGENT},
+            timeout=6,
+        )
+        if q_resp.status_code != 200:
+            return None
+        q_items = (q_resp.json() or {}).get("items") or []
+        if not q_items or not isinstance(q_items[0], dict):
+            return None
+        q = q_items[0]
+
+        import html as html_lib
+
+        title = html_lib.unescape(str(q.get("title") or "Question")).strip()
+        tags = ", ".join(str(t) for t in (q.get("tags") or [])[:8])
+        q_score = q.get("score", 0)
+        q_body_md = _html_to_markdown_bs4(str(q.get("body") or ""))
+
+        parts: List[str] = [f"# {title}"]
+        meta = f"Source: {site} | Score: {q_score}"
+        if tags:
+            meta += f" | Tags: {tags}"
+        parts.append(meta)
+        parts.append(f"## Question\n\n{q_body_md}")
+
+        # Fetch top 3 highest-voted / accepted answers
+        a_resp = sess.get(
+            f"https://api.stackexchange.com/2.3/questions/{qid}/answers",
+            params={
+                "site": site,
+                "order": "desc",
+                "sort": "votes",
+                "pagesize": 3,
+                "filter": "withbody",
+            },
+            headers={"Accept": "application/json", "User-Agent": _DEFAULT_USER_AGENT},
+            timeout=6,
+        )
+        if a_resp.status_code == 200:
+            answers = (a_resp.json() or {}).get("items") or []
+            # Put accepted answer first if present
+            answers = sorted(
+                (a for a in answers if isinstance(a, dict)),
+                key=lambda a: (bool(a.get("is_accepted")), int(a.get("score", 0))),
+                reverse=True,
+            )
+            for idx, ans in enumerate(answers[:3], start=1):
+                ans_score = ans.get("score", 0)
+                label = (
+                    f"Accepted Answer (Score: {ans_score})"
+                    if ans.get("is_accepted")
+                    else f"Answer {idx} (Score: {ans_score})"
+                )
+                ans_body_md = _html_to_markdown_bs4(str(ans.get("body") or ""))
+                if ans_body_md:
+                    parts.append(f"## {label}\n\n{ans_body_md}")
+
+        combined = "\n\n".join(parts).strip()
+        if _is_valid_extracted_content(combined, min_chars=80):
+            return combined
+    except Exception as exc:
+        logger.warning("StackExchange API fast-path failed for %s (%s); falling back.", target_url, exc)
+    return None
+
+
 def _html_to_markdown_bs4(html_text: str) -> str:
-    """Fallback HTML-to-Markdown stripper removing navigation/script chrome cleanly."""
-    soup = BeautifulSoup(html_text or "", "html.parser")
+    """Fallback HTML-to-Markdown stripper removing navigation/script chrome while preserving math."""
+    safe_html = _preserve_math_in_html(html_text or "")
+    soup = BeautifulSoup(safe_html, "html.parser")
     for tag in soup(["script", "style", "nav", "footer", "header", "aside", "svg", "noscript"]):
         tag.decompose()
 
@@ -681,6 +1144,12 @@ def _fetch_tier1_local(target_url: str) -> Tuple[Optional[str], Optional[str], O
     Returns (extracted_markdown, extraction_tier, raw_html_for_fallback).
     0 API credits.
     """
+    # Fast-path: StackExchange / StackOverflow public JSON API (clean LaTeX, no Cloudflare 403)
+    if _parse_stackexchange_url(target_url) is not None:
+        se_md = _fetch_stackexchange_api(target_url)
+        if se_md:
+            return se_md, "stackexchange_api", None
+
     fetch_target = _rewrite_github_blob_url(target_url)
     is_github_raw = fetch_target != target_url or "raw.githubusercontent.com" in fetch_target.lower()
 
@@ -720,6 +1189,17 @@ def _fetch_tier1_local(target_url: str) -> Tuple[Optional[str], Optional[str], O
             logger.warning("PDF extraction failed for %s (%s).", final_url, exc)
             return None, None, None
 
+    # Fix requests' ISO-8859-1 default for text/html when servers omit charset in headers
+    resp_enc = getattr(resp, "encoding", None)
+    if (
+        isinstance(resp_enc, str)
+        and resp_enc.lower() in ("iso-8859-1", "latin-1")
+        and "charset=" not in content_type
+    ):
+        try:
+            resp.encoding = getattr(resp, "apparent_encoding", None) or "utf-8"
+        except Exception:
+            pass
     html_or_text = resp.text or ""
     if is_github_raw or any(
         ct in content_type for ct in ("text/plain", "text/markdown", "application/json")
@@ -729,11 +1209,12 @@ def _fetch_tier1_local(target_url: str) -> Tuple[Optional[str], Optional[str], O
             return stripped, ("github_raw" if is_github_raw else "raw_text"), None
 
     raw_html = html_or_text
+    math_safe_html = _preserve_math_in_html(raw_html)
     try:
         import trafilatura
 
         extracted = trafilatura.extract(
-            raw_html,
+            math_safe_html,
             url=final_url,
             output_format="markdown",
             include_links=True,
@@ -751,23 +1232,41 @@ def _fetch_tier1_local(target_url: str) -> Tuple[Optional[str], Optional[str], O
 
 
 def _fetch_tier2_jina(target_url: str) -> Optional[str]:
-    try:
-        resp = _get_http_session().get(
-            f"https://r.jina.ai/{target_url}",
-            headers={
-                **_BROWSER_HEADERS,
-                "X-Return-Format": "markdown",
-                "Accept": "text/markdown,text/plain;q=0.9,*/*;q=0.8",
-            },
-            timeout=8,
-        )
-        if resp.status_code >= 400:
-            logger.warning("Tier 2 Jina Reader HTTP %s for %s.", resp.status_code, target_url)
+    headers = {
+        **_BROWSER_HEADERS,
+        "X-Return-Format": "markdown",
+        "X-Retain-Images": "none",
+        "X-Remove-Selector": "nav, header, footer, aside, .sidebar, #sidebar, .cookie-banner, .modal",
+        "Accept": "text/markdown,text/plain;q=0.9,*/*;q=0.8",
+    }
+    for attempt in range(2):
+        try:
+            resp = _get_http_session().get(
+                f"https://r.jina.ai/{target_url}",
+                headers=headers,
+                timeout=8,
+            )
+            if resp.status_code in _TRANSIENT_HTTP_STATUSES and attempt == 0:
+                logger.warning("Tier 2 Jina Reader transient HTTP %s for %s; retrying once.", resp.status_code, target_url)
+                time.sleep(0.5)
+                continue
+            if resp.status_code >= 400:
+                logger.warning("Tier 2 Jina Reader HTTP %s for %s.", resp.status_code, target_url)
+                return None
+            cleaned = _clean_extracted_markdown(resp.text or "")
+            if _is_valid_extracted_content(cleaned, min_chars=200):
+                return cleaned
             return None
-        if _is_valid_extracted_content(resp.text, min_chars=200):
-            return resp.text.strip()
-    except Exception as exc:
-        logger.warning("Tier 2 Jina Reader failed for %s (%s).", target_url, exc)
+        except (requests.Timeout, requests.ConnectionError) as exc:
+            if attempt == 0:
+                logger.warning("Tier 2 Jina Reader transient error for %s (%s); retrying once.", target_url, exc)
+                time.sleep(0.5)
+                continue
+            logger.warning("Tier 2 Jina Reader failed after retry for %s (%s).", target_url, exc)
+            return None
+        except Exception as exc:
+            logger.warning("Tier 2 Jina Reader failed for %s (%s).", target_url, exc)
+            return None
     return None
 
 
@@ -776,23 +1275,37 @@ def _fetch_tier3_tavily(target_url: str) -> Optional[str]:
     if not api_key:
         return None
 
-    try:
-        resp = _get_http_session().post(
-            "https://api.tavily.com/extract",
-            json={"api_key": api_key, "urls": [target_url]},
-            timeout=8,
-        )
-        if resp.status_code >= 400:
-            logger.warning("Tier 3 Tavily Extract HTTP %s for %s.", resp.status_code, target_url)
+    for attempt in range(2):
+        try:
+            resp = _get_http_session().post(
+                "https://api.tavily.com/extract",
+                json={"api_key": api_key, "urls": [target_url]},
+                timeout=8,
+            )
+            if resp.status_code in _TRANSIENT_HTTP_STATUSES and attempt == 0:
+                logger.warning("Tier 3 Tavily Extract transient HTTP %s for %s; retrying once.", resp.status_code, target_url)
+                time.sleep(0.5)
+                continue
+            if resp.status_code >= 400:
+                logger.warning("Tier 3 Tavily Extract HTTP %s for %s.", resp.status_code, target_url)
+                return None
+            data = resp.json()
+            results = data.get("results") or []
+            if results and isinstance(results[0], dict):
+                raw_content = _clean_extracted_markdown(str(results[0].get("raw_content") or ""))
+                if _is_valid_extracted_content(raw_content, min_chars=50):
+                    return raw_content
             return None
-        data = resp.json()
-        results = data.get("results") or []
-        if results and isinstance(results[0], dict):
-            raw_content = str(results[0].get("raw_content") or "").strip()
-            if _is_valid_extracted_content(raw_content, min_chars=50):
-                return raw_content
-    except Exception as exc:
-        logger.warning("Tier 3 Tavily Extract failed for %s (%s).", target_url, exc)
+        except (requests.Timeout, requests.ConnectionError) as exc:
+            if attempt == 0:
+                logger.warning("Tier 3 Tavily Extract transient error for %s (%s); retrying once.", target_url, exc)
+                time.sleep(0.5)
+                continue
+            logger.warning("Tier 3 Tavily Extract failed after retry for %s (%s).", target_url, exc)
+            return None
+        except Exception as exc:
+            logger.warning("Tier 3 Tavily Extract failed for %s (%s).", target_url, exc)
+            return None
     return None
 
 
@@ -857,24 +1370,50 @@ def _split_markdown_sections(markdown_text: str) -> Tuple[List[Dict[str, str]], 
     return refined, headings
 
 
+def _stem_token(tok: str) -> str:
+    """Lightweight suffix normalizer for BM25 matching (zero external deps)."""
+    if len(tok) <= 4 or tok.isdigit():
+        return tok
+    for suffix in ("ational", "ization", "ations", "ation", "ments", "ment", "ings", "ing", "ions", "ion", "ies", "ied", "ers", "ed", "es", "al", "ly", "s"):
+        if tok.endswith(suffix) and (len(tok) - len(suffix)) >= 3:
+            if suffix in ("ies", "ied"):
+                return tok[: -len(suffix)] + "y"
+            return tok[: -len(suffix)]
+    return tok
+
+
+def _tokenize_for_bm25(text: str, drop_stopwords: bool = True) -> List[str]:
+    raw_tokens = re.findall(r"[a-z0-9_]+", (text or "").lower())
+    out: List[str] = []
+    for tok in raw_tokens:
+        if len(tok) <= 1:
+            continue
+        if drop_stopwords and tok in _STOPWORDS:
+            continue
+        out.append(_stem_token(tok))
+    return out
+
+
 def _score_sections_bm25(sections: List[Dict[str, str]], focus_query: str) -> List[float]:
-    """Score sections using BM25 + heading overlap + exact phrase bonus."""
+    """Score sections using stopword-filtered, stemmed BM25 + heading overlap + exact phrase bonus."""
     query_clean = (focus_query or "").strip().lower()
-    query_terms = [t for t in re.findall(r"[a-z0-9_]+", query_clean) if len(t) > 1]
+    query_terms = _tokenize_for_bm25(query_clean, drop_stopwords=True)
     if not query_terms:
-        query_terms = query_clean.split()
+        query_terms = _tokenize_for_bm25(query_clean, drop_stopwords=False)
     if not query_terms or not sections:
         return [0.0 for _ in sections]
 
-    tokenized_docs = [re.findall(r"[a-z0-9_]+", s["text"].lower()) for s in sections]
+    tokenized_docs = [_tokenize_for_bm25(s["text"], drop_stopwords=True) for s in sections]
     n_docs = len(tokenized_docs)
     avgdl = sum(len(d) for d in tokenized_docs) / max(1, n_docs)
     k1 = 1.5
     b = 0.75
 
-    df: Dict[str, int] = {}
-    for term in set(query_terms):
-        df[term] = sum(1 for doc in tokenized_docs if term in doc)
+    unique_q = list(dict.fromkeys(query_terms))
+    df: Dict[str, int] = {
+        term: sum(1 for doc in tokenized_docs if term in doc)
+        for term in unique_q
+    }
 
     scores: List[float] = []
     for sec, doc in zip(sections, tokenized_docs):
@@ -894,101 +1433,144 @@ def _score_sections_bm25(sections: List[Dict[str, str]], focus_query: str) -> Li
 
         heading_l = sec.get("heading", "").lower()
         body_l = sec.get("text", "").lower()
+        heading_stems = set(_tokenize_for_bm25(heading_l, drop_stopwords=True))
         if query_clean in heading_l:
             bm25 += 8.0
         elif query_clean in body_l:
             bm25 += 4.0
         else:
-            heading_hits = sum(1 for t in set(query_terms) if t in heading_l)
-            bm25 += heading_hits * 2.0
+            heading_hits = sum(1 for t in unique_q if t in heading_stems or t in heading_l)
+            bm25 += heading_hits * 2.5
 
         scores.append(bm25)
 
     return scores
 
 
+def _sequential_slice_with_toc(
+    sections: List[Dict[str, str]],
+    headings: List[str],
+    max_tokens: int,
+    prefix_note: Optional[str] = None,
+) -> str:
+    toc_lines = [f"- {h}" for h in headings[:40]]
+    toc_block = (
+        "\n\n---\n## Document Headings (Remaining Sections)\n" + "\n".join(toc_lines)
+        if toc_lines
+        else ""
+    )
+    toc_tokens = _estimate_tokens(toc_block)
+    note_tokens = _estimate_tokens(prefix_note) if prefix_note else 0
+    body_budget = max(200, max_tokens - min(toc_tokens, max_tokens // 3) - note_tokens)
+
+    chosen: List[str] = []
+    if prefix_note:
+        chosen.append(prefix_note)
+    used = 0
+    for sec in sections:
+        sec_tok = _estimate_tokens(sec["text"])
+        if used + sec_tok <= body_budget:
+            chosen.append(sec["text"])
+            used += sec_tok
+        elif len(chosen) == (1 if prefix_note else 0):
+            char_cap = max(200, body_budget * 4)
+            chosen.append(sec["text"][:char_cap].rstrip() + "\n[... Section truncated ...]")
+            used = body_budget
+            break
+        else:
+            break
+
+    result_text = "\n\n".join(chosen)
+    if toc_block and (_estimate_tokens(result_text) + toc_tokens) <= max_tokens:
+        result_text += toc_block
+    elif toc_lines:
+        remaining_budget = max(80, max_tokens - _estimate_tokens(result_text))
+        compact_toc = "\n\n---\n## Document Headings\n" + "\n".join(toc_lines)
+        if _estimate_tokens(compact_toc) <= remaining_budget:
+            result_text += compact_toc
+        else:
+            result_text += "\n\n---\n## Document Headings\n" + "\n".join(toc_lines[:10])
+    return result_text.strip()
+
+
 def _slice_markdown_for_budget(
     markdown_text: str,
     focus_query: Optional[str],
     max_tokens: int,
-) -> Tuple[str, bool]:
-    """Slice extracted Markdown to fit within max_tokens, preserving TOC or focus matches."""
+) -> Tuple[str, bool, Optional[bool]]:
+    """
+    Slice extracted Markdown to fit within max_tokens, preserving TOC or focus matches.
+    Returns (sliced_markdown, truncated, focus_matched_or_None).
+    """
+    has_focus = bool(focus_query and focus_query.strip())
     if _estimate_tokens(markdown_text) <= max_tokens:
-        return markdown_text, False
+        if not has_focus:
+            return markdown_text, False, None
+        sections_small, _ = _split_markdown_sections(markdown_text)
+        scores_small = _score_sections_bm25(sections_small, focus_query or "")
+        return markdown_text, False, (max(scores_small, default=0.0) > 0.0)
 
     sections, headings = _split_markdown_sections(markdown_text)
     if not sections:
         char_cap = max_tokens * 4
-        return markdown_text[:char_cap].rstrip() + "\n\n[... Truncated ...]", True
+        return (
+            markdown_text[:char_cap].rstrip() + "\n\n[... Truncated ...]",
+            True,
+            (False if has_focus else None),
+        )
 
     # No focus_query: return intro / top sections + TOC of remaining headings
-    if not focus_query or not focus_query.strip():
-        toc_lines = [f"- {h}" for h in headings[:40]]
-        toc_block = (
-            "\n\n---\n## Document Headings (Remaining Sections)\n" + "\n".join(toc_lines)
-            if toc_lines
-            else ""
-        )
-        toc_tokens = _estimate_tokens(toc_block)
-        body_budget = max(200, max_tokens - min(toc_tokens, max_tokens // 3))
+    if not has_focus:
+        return _sequential_slice_with_toc(sections, headings, max_tokens), True, None
 
-        chosen: List[str] = []
-        used = 0
-        for sec in sections:
-            sec_tok = _estimate_tokens(sec["text"])
-            if used + sec_tok <= body_budget:
-                chosen.append(sec["text"])
-                used += sec_tok
-            elif not chosen:
-                char_cap = max(200, body_budget * 4)
-                chosen.append(sec["text"][:char_cap].rstrip() + "\n[... Section truncated ...]")
-                used = body_budget
-                break
-            else:
-                break
-
-        result_text = "\n\n".join(chosen)
-        if toc_block and (_estimate_tokens(result_text) + toc_tokens) <= max_tokens:
-            result_text += toc_block
-        elif toc_lines:
-            remaining_budget = max(80, max_tokens - _estimate_tokens(result_text))
-            compact_toc = "\n\n---\n## Document Headings\n" + "\n".join(toc_lines)
-            if _estimate_tokens(compact_toc) <= remaining_budget:
-                result_text += compact_toc
-            else:
-                result_text += "\n\n---\n## Document Headings\n" + "\n".join(toc_lines[:10])
-        return result_text.strip(), True
-
-    # Focus-aware slicing: page intro + top-scoring matching sections
+    # Focus-aware slicing
+    assert focus_query is not None
     scores = _score_sections_bm25(sections, focus_query)
-    selected_indices: List[int] = [0]
+    max_score = max(scores, default=0.0)
+
+    # Zero-match fallback: return sequential top sections + TOC and signal focus_matched=False
+    if max_score <= 0.0:
+        note = (
+            f'[Note: focus_query "{focus_query.strip()}" did not match specific sections; '
+            "showing top of page and headings.]"
+        )
+        return _sequential_slice_with_toc(sections, headings, max_tokens, prefix_note=note), True, False
+
+    chosen_sections: Dict[int, str] = {}
+    used_tokens = 0
+
+    # Conditionally include section 0 (intro) only if relevant or compact
     intro_text = sections[0]["text"]
-    intro_cap_tokens = max(120, int(max_tokens * 0.25))
-    if _estimate_tokens(intro_text) > intro_cap_tokens:
-        intro_text = intro_text[: intro_cap_tokens * 4].rstrip() + "\n[... Intro truncated ...]"
-    used_tokens = _estimate_tokens(intro_text)
+    intro_tok = _estimate_tokens(intro_text)
+    intro_cap_tokens = max(100, int(max_tokens * 0.18))
+    if scores[0] > 0.0 or intro_tok <= intro_cap_tokens:
+        if intro_tok > intro_cap_tokens and scores[0] < max_score:
+            intro_text = intro_text[: intro_cap_tokens * 4].rstrip() + "\n[... Intro truncated ...]"
+            intro_tok = _estimate_tokens(intro_text)
+        if intro_tok <= max_tokens:
+            chosen_sections[0] = intro_text
+            used_tokens += intro_tok
 
     ranked_indices = sorted(
-        (i for i in range(1, len(sections))),
+        (i for i in range(len(sections)) if i not in chosen_sections and scores[i] > 0.0),
         key=lambda idx: (scores[idx], -idx),
         reverse=True,
     )
 
-    chosen_sections: Dict[int, str] = {0: intro_text}
     for idx in ranked_indices:
-        if scores[idx] <= 0 and len(chosen_sections) > 1:
-            break
         sec_text = sections[idx]["text"]
         sec_tok = _estimate_tokens(sec_text)
-        if used_tokens + sec_tok <= max_tokens:
+        remaining = max_tokens - used_tokens
+        if remaining <= 40:
+            break
+        if sec_tok <= remaining:
             chosen_sections[idx] = sec_text
             used_tokens += sec_tok
-            selected_indices.append(idx)
-        elif len(chosen_sections) == 1 and sec_tok > (max_tokens - used_tokens):
-            avail_chars = max(200, (max_tokens - used_tokens) * 4 - 40)
+        elif not any(i != 0 for i in chosen_sections):
+            # Never skip the #1 highest-scoring matching section; truncate it cleanly to fit
+            avail_chars = max(200, remaining * 4 - 40)
             chosen_sections[idx] = sec_text[:avail_chars].rstrip() + "\n[... Section truncated ...]"
             used_tokens = max_tokens
-            selected_indices.append(idx)
             break
 
     ordered_parts = [chosen_sections[i] for i in sorted(chosen_sections)]
@@ -999,13 +1581,15 @@ def _slice_markdown_for_budget(
         if _estimate_tokens(output_text) + _estimate_tokens(toc_block) <= max_tokens:
             output_text += toc_block
 
-    return output_text.strip(), True
+    return output_text.strip(), True, True
 
 
 def fetch_url(
     url: str,
     focus_query: Optional[str] = None,
     max_tokens: int = 2000,
+    cache_bust: bool = False,
+    max_age_seconds: Optional[int] = None,
 ) -> Dict[str, Any]:
     """Fetch and convert a webpage or PDF to clean Markdown using a 4-tier cascade."""
     normalized_url = normalize_web_url(url)
@@ -1017,17 +1601,18 @@ def fetch_url(
     focus_norm = (focus_query or "").strip()
 
     final_cache_key = ("fetch_url", normalized_url, focus_norm.lower(), clamped_tokens)
-    cached_final = _web_cache.get(final_cache_key)
-    if cached_final is not None:
-        cached_final["cached"] = True
-        return cached_final
+    if not cache_bust:
+        cached_final = _web_cache.get(final_cache_key, max_age_seconds=max_age_seconds)
+        if cached_final is not None:
+            cached_final["cached"] = True
+            return cached_final
 
     dns_ssrf_error = validate_url_ssrf(normalized_url, resolve_dns=True)
     if dns_ssrf_error:
         return {"ok": False, "url": normalized_url, "error": dns_ssrf_error}
 
     raw_cache_key = ("fetch_raw", normalized_url)
-    cached_raw = _web_cache.get(raw_cache_key)
+    cached_raw = None if cache_bust else _web_cache.get(raw_cache_key, max_age_seconds=max_age_seconds)
 
     extracted_md: Optional[str] = None
     tier_used = ""
@@ -1038,7 +1623,7 @@ def fetch_url(
     else:
         raw_html: Optional[str] = None
         try:
-            # Tier 1: Local fast fetch + trafilatura / GitHub raw / PDF parser
+            # Tier 1: Local fast fetch + StackExchange API / trafilatura / GitHub raw / PDF parser
             extracted_md, tier_used, raw_html = _fetch_tier1_local(normalized_url)
         except PermissionError as sec_exc:
             return {"ok": False, "url": normalized_url, "error": str(sec_exc)}
@@ -1058,7 +1643,7 @@ def fetch_url(
         # Tier 4: Offline/keyless BeautifulSoup tag-stripper fallback
         if not extracted_md and raw_html:
             stripped_md = _html_to_markdown_bs4(raw_html)
-            if stripped_md:
+            if stripped_md and _is_valid_extracted_content(stripped_md, min_chars=40):
                 extracted_md = stripped_md
                 tier_used = "bs4_fallback"
 
@@ -1066,16 +1651,16 @@ def fetch_url(
             return {
                 "ok": False,
                 "url": normalized_url,
-                "error": f"Unable to extract readable content from '{normalized_url}' across all 4 tiers.",
+                "error": f"Unable to extract readable content from '{normalized_url}' across all 4 tiers (page may be paywalled, JS-gated, or bot-protected).",
             }
 
         _web_cache.set(raw_cache_key, {"markdown": extracted_md, "tier": tier_used})
 
-    sliced_md, truncated = _slice_markdown_for_budget(
+    sliced_md, truncated, focus_matched = _slice_markdown_for_budget(
         extracted_md, focus_query=focus_norm or None, max_tokens=clamped_tokens
     )
     domain_label = _display_domain(normalized_url)
-    result = {
+    result: Dict[str, Any] = {
         "ok": True,
         "url": normalized_url,
         "tier": tier_used,
@@ -1084,6 +1669,8 @@ def fetch_url(
         "content": sliced_md,
         "sources": [{"title": domain_label, "url": normalized_url, "domain": domain_label}],
     }
+    if focus_matched is not None:
+        result["focus_matched"] = focus_matched
     _web_cache.set(final_cache_key, result)
     return dict(result)
 

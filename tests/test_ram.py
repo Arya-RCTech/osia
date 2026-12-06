@@ -1,37 +1,51 @@
-import os
-import gc
 import asyncio
+import gc
+import sys
+from pathlib import Path
 
-def get_rss_mb():
-    with open('/proc/self/status') as f:
-        for line in f:
-            if line.startswith('VmRSS:'):
-                return int(line.split()[1]) / 1024
-    return 0
+ROOT_DIR = Path(__file__).resolve().parent.parent
+BACKEND_DIR = ROOT_DIR / "backend"
+for p in (str(ROOT_DIR), str(BACKEND_DIR)):
+    if p not in sys.path:
+        sys.path.insert(0, p)
 
-print(f"Initial RSS: {get_rss_mb():.2f} MB")
 
-from context_engine import ContextEngine
+def get_rss_mb() -> float:
+    status_path = Path("/proc/self/status")
+    if status_path.exists():
+        for line in status_path.read_text(encoding="utf-8").splitlines():
+            if line.startswith("VmRSS:"):
+                return int(line.split()[1]) / 1024.0
+    try:
+        import psutil  # type: ignore[import-untyped]
+        return psutil.Process().memory_info().rss / (1024.0 * 1024.0)
+    except Exception:
+        return 0.0
 
-eng = ContextEngine()
-print(f"After init RSS: {get_rss_mb():.2f} MB")
 
-async def run_prompts():
+async def run_prompts() -> None:
+    print(f"Initial RSS: {get_rss_mb():.2f} MB")
+    from context_engine import ContextEngine
+
+    eng = ContextEngine()
+    print(f"After init RSS: {get_rss_mb():.2f} MB")
+
     for i in range(3):
-        print(f"\n--- Prompt {i+1} ---")
+        print(f"\n--- Prompt {i + 1} ---")
         msg = f"Tell me a short joke about the number {i}."
-        
-        # Simulate chat_stream
-        async for chunk in eng.chat_stream(msg, "qwen3.5:4b", False):
+        async for _chunk in eng.chat_stream(msg, "qwen3.5:4b", False):
             pass
-            
-        import ctypes
-        try:
-            ctypes.CDLL("libc.so.6").malloc_trim(0)
-        except:
-            pass
-            
-        gc.collect()
-        print(f"After Prompt {i+1} RSS: {get_rss_mb():.2f} MB")
 
-asyncio.run(run_prompts())
+        if sys.platform.startswith("linux"):
+            import ctypes
+            try:
+                ctypes.CDLL("libc.so.6").malloc_trim(0)
+            except Exception:
+                pass
+
+        gc.collect()
+        print(f"After Prompt {i + 1} RSS: {get_rss_mb():.2f} MB")
+
+
+if __name__ == "__main__":
+    asyncio.run(run_prompts())

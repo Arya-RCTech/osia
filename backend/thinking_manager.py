@@ -69,6 +69,7 @@ def apply_thinking_config_koboldcpp(model_id: str, kwargs: dict, thinking: bool)
             kwargs["min_p"] = 0.0
             kwargs["presence_penalty"] = 0.0
             kwargs["repetition_penalty"] = 1.0
+            kwargs["repeat_penalty"] = 1.0
         else:
             template_kwargs = {
                 "enable_thinking": False,
@@ -82,6 +83,7 @@ def apply_thinking_config_koboldcpp(model_id: str, kwargs: dict, thinking: bool)
             kwargs["min_p"] = 0.0
             kwargs["presence_penalty"] = 1.5
             kwargs["repetition_penalty"] = 1.0
+            kwargs["repeat_penalty"] = 1.0
 
         kwargs["extra_body"]["chat_template_kwargs"] = template_kwargs
         kwargs["chat_template_kwargs"] = template_kwargs

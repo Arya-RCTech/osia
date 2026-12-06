@@ -21,7 +21,9 @@ ONNX_RERANK_TOKENIZER_FILE = "tokenizer.json"
 RERANK_MAX_TOKENS = 512
 RERANK_BATCH_SIZE = 4
 RERANK_INTRA_OP_THREADS = 4
-RERANK_IDLE_UNLOAD_SECONDS = 600.0
+RERANK_IDLE_UNLOAD_SECONDS = float(
+    os.environ.get("OSIA_RERANK_IDLE_SECONDS", "120.0" if os.name == "nt" else "600.0")
+)
 
 
 class OnnxCrossEncoderReranker:

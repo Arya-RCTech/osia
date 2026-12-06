@@ -5,6 +5,7 @@ import 'package:provider/provider.dart';
 import '../../providers/chat_provider.dart';
 import '../../models/chat_message.dart';
 import '../../theme/osia_theme.dart';
+import '../settings_screen.dart';
 import 'hardware_monitor_card.dart';
 
 /// Thread sidebar: empty dashboard area, new-chat button, message-content search,
@@ -207,9 +208,27 @@ class _ThreadSidebarState extends State<ThreadSidebar> {
           ),
           Container(
             width: double.infinity,
-            padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 10),
+            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 6),
             decoration: const BoxDecoration(border: Border(top: BorderSide(color: OsiaColors.divider))),
-            child: Text('${provider.threads.length} chats', style: const TextStyle(color: OsiaColors.textMuted, fontSize: 11)),
+            child: Row(
+              children: [
+                Text('${provider.threads.length} chats', style: const TextStyle(color: OsiaColors.textMuted, fontSize: 11)),
+                const Spacer(),
+                IconButton(
+                  icon: const Icon(Icons.settings_outlined, size: 17),
+                  color: OsiaColors.textMuted,
+                  tooltip: 'Settings',
+                  visualDensity: VisualDensity.compact,
+                  splashRadius: 16,
+                  onPressed: () {
+                    if (widget.overlay) widget.onClose();
+                    Navigator.of(context).push(
+                      MaterialPageRoute<void>(builder: (_) => const SettingsScreen()),
+                    );
+                  },
+                ),
+              ],
+            ),
           ),
         ]),
       ),

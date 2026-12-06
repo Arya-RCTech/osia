@@ -68,33 +68,38 @@ def stream_request(name, model_id, message):
     print(f"[{name}] Done: {len(text)} chars, {chunks} chunks, {elapsed:.2f}s, error={error}")
 
 
-print("[CONCURRENT TEST] Firing two requests at the same time...")
-print("Request 1: qwen3.5:4b")
-print("Request 2: qwen3.5:4b (sent 0.5s later)")
-print("-" * 60)
+def main() -> None:
+    print("[CONCURRENT TEST] Firing two requests at the same time...")
+    print("Request 1: qwen3.5:4b")
+    print("Request 2: qwen3.5:4b (sent 0.5s later)")
+    print("-" * 60)
 
-t1 = threading.Thread(target=stream_request, args=("req1", "qwen3.5:4b", "Tell me a one-line joke."))
-t2 = threading.Thread(target=stream_request, args=("req2", "qwen3.5:4b", "What is 2+2?"))
+    t1 = threading.Thread(target=stream_request, args=("req1", "qwen3.5:4b", "Tell me a one-line joke."))
+    t2 = threading.Thread(target=stream_request, args=("req2", "qwen3.5:4b", "What is 2+2?"))
 
-t1.start()
-time.sleep(0.5)  # Simulate the user sending a second message shortly after
-t2.start()
+    t1.start()
+    time.sleep(0.5)  # Simulate the user sending a second message shortly after
+    t2.start()
 
-t1.join(timeout=120)
-t2.join(timeout=120)
+    t1.join(timeout=120)
+    t2.join(timeout=120)
 
-print(f"\n{'='*60}")
-print("RESULTS:")
-for name, r in sorted(results.items()):
-    status = "✅ PASS" if r["text_len"] > 0 and r["error"] is None else "❌ FAIL"
-    print(f"  {name} ({r['model']}): {status} | {r['text_len']} chars, {r['chunks']} chunks, {r['elapsed']}s")
-    if r.get("error"):
-        print(f"       Error: {r['error']}")
-    print(f"       Preview: {r['text_preview'][:80]}")
+    print(f"\n{'='*60}")
+    print("RESULTS:")
+    for name, r in sorted(results.items()):
+        status = "✅ PASS" if r["text_len"] > 0 and r["error"] is None else "❌ FAIL"
+        print(f"  {name} ({r['model']}): {status} | {r['text_len']} chars, {r['chunks']} chunks, {r['elapsed']}s")
+        if r.get("error"):
+            print(f"       Error: {r['error']}")
+        print(f"       Preview: {r['text_preview'][:80]}")
 
-# Check that the server is still alive
-try:
-    h = requests.get(f"{BASE_URL}/api/v1/health", timeout=3)
-    print(f"\n[SERVER ALIVE] Health check: {h.status_code}")
-except Exception as e:
-    print(f"\n[SERVER CRASHED] Health check failed: {e}")
+    # Check that the server is still alive
+    try:
+        h = requests.get(f"{BASE_URL}/api/v1/health", timeout=3)
+        print(f"\n[SERVER ALIVE] Health check: {h.status_code}")
+    except Exception as e:
+        print(f"\n[SERVER CRASHED] Health check failed: {e}")
+
+
+if __name__ == "__main__":
+    main()

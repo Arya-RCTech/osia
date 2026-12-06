@@ -32,9 +32,9 @@ class TestGatewayRoutingAndCoercion:
         assert tool_registry.is_destructive("web_search") is False
         assert tool_registry.is_destructive("fetch_url") is False
 
-        # Verify web_search and fetch_url are registered with domain="core"
+        # Verify web_search is registered with domain="core" and fetch_url with domain="web"
         assert tool_registry._tools["web_search"]["domain"] == "core"
-        assert tool_registry._tools["fetch_url"]["domain"] == "core"
+        assert tool_registry._tools["fetch_url"]["domain"] == "web"
 
         # Verify get_time is NOT registered in "core"
         assert tool_registry._tools["get_time"]["domain"] != "core"
@@ -50,14 +50,13 @@ class TestGatewayRoutingAndCoercion:
     def test_router_triggers_for_urls_and_search_queries(self):
         persona_tools = ["get_time", "web_search", "fetch_url", "read_file"]
 
-        # 1. web_search and fetch_url are in "core" and are ALWAYS returned on any prompt
+        # 1. web_search is in "core" and ALWAYS returned on any prompt; fetch_url is in "web" pack
         core_tools = tool_registry.get_tools_for_packs(["core"], persona_tools)
         assert "web_search" in core_tools
-        assert "fetch_url" in core_tools
         assert "memory_query" in core_tools
         assert "get_time" not in core_tools
 
-        # 2. On casual prompts (no web regex matches), "core" pack is active and yields web tools
+        # 2. On casual prompts (no URL/fetch regex matches), "core" pack is active and yields web_search
         packs_casual = tool_registry.resolve_active_tool_packs(
             "Hey, how is your day going?",
             "conversational",
@@ -66,17 +65,17 @@ class TestGatewayRoutingAndCoercion:
         assert "core" in packs_casual
         tools_casual = tool_registry.get_tools_for_packs(packs_casual, persona_tools)
         assert "web_search" in tools_casual
-        assert "fetch_url" in tools_casual
         assert "memory_query" in tools_casual
         assert "get_time" not in tools_casual
 
-        # 3. For any other prompt, get_tools_for_packs on ["core"] always returns web_search/fetch_url without regex
+        # 3. Prompts with URLs activate the "web" pack and include fetch_url
         packs_url = tool_registry.resolve_active_tool_packs(
             "Can you read https://example.com and summarize it?",
             "general",
             persona_tools,
         )
         assert "core" in packs_url
+        assert "web" in packs_url
         tools_url = tool_registry.get_tools_for_packs(packs_url, persona_tools)
         assert "web_search" in tools_url
         assert "fetch_url" in tools_url
@@ -86,7 +85,6 @@ class TestGatewayRoutingAndCoercion:
         core_with_time_persona = tool_registry.get_tools_for_packs(["core"], ["get_time", "read_file"])
         assert "get_time" not in core_with_time_persona
         assert "web_search" in core_with_time_persona
-        assert "fetch_url" in core_with_time_persona
 
     def test_parameter_alias_and_type_coercion(self):
         name_s, args_s, err_s = tool_registry.validate_and_coerce_call(
@@ -114,12 +112,14 @@ class TestGatewayRoutingAndCoercion:
             {
                 "ok": True,
                 "content": long_text,
+                "items": [{"title": "Wikipedia", "url": "https://en.wikipedia.org/wiki/OS", "domain": "en.wikipedia.org", "snippet": "OS"}],
                 "sources": [{"title": "Wikipedia", "url": "https://en.wikipedia.org/wiki/OS", "domain": "en.wikipedia.org"}],
             },
         )
         assert "sources" not in proj_search
+        assert "items" not in proj_search
         assert proj_search.get("truncated") is True
-        assert (len(proj_search["content"]) // 4) <= 1300  # 1,200-token cap + marker
+        assert (len(proj_search["content"]) // 4) <= 1900  # 1,800-token cap + marker
 
         proj_fetch = tool_registry.project_tool_output(
             "fetch_url",
@@ -229,11 +229,15 @@ class TestSearchCascadeAndCache:
         res = web_search("OSIA web pack", max_results=5)
         assert res["ok"] is True
         assert res["engine"] == "tavily"
+        assert res["answer"] == "OSIA uses a 3-tier cascading search engine."
+        assert len(res["items"]) == 1
+        assert res["items"][0]["domain"] == "example.org"
         assert "Synthesized Summary: OSIA uses a 3-tier cascading search engine." in res["content"]
 
-        # Without TAVILY_API_KEY, Tier 1 is skipped cleanly and Tier 2 runs
+        # Without TAVILY_API_KEY (both env and encrypted vault), Tier 1 is skipped cleanly and Tier 2 runs
         _web_cache.clear()
         monkeypatch.delenv("TAVILY_API_KEY", raising=False)
+        monkeypatch.setattr(web_ops, "_get_tavily_api_key", lambda: "")
         monkeypatch.setattr(
             web_ops,
             "_search_tier2_ddg",
@@ -244,6 +248,70 @@ class TestSearchCascadeAndCache:
         res_nokey = web_search("OSIA web pack", max_results=5)
         assert res_nokey["ok"] is True
         assert res_nokey["engine"] == "duckduckgo"
+
+    def test_paywall_filtering_and_query_relaxation_and_cache_bust(self, monkeypatch):
+        monkeypatch.setattr(web_ops, "_get_tavily_api_key", lambda: "tvly-test-key")
+        captured_payloads = []
+        mock_session = MagicMock()
+
+        def fake_post(url, **kwargs):
+            payload = kwargs.get("json") or {}
+            captured_payloads.append(payload)
+            q = payload.get("query", "")
+            # First call with verbose conversational query returns empty -> triggers query relaxation
+            if "find me a really hard" in q.lower():
+                return SimpleNamespace(status_code=200, json=lambda: {"results": []})
+            return SimpleNamespace(
+                status_code=200,
+                json=lambda: {
+                    "answer": "Consider a solid cylinder rolling without slipping.",
+                    "results": [
+                        {"title": "Paywall Stub", "url": "https://www.scribd.com/doc/123", "content": "Locked"},
+                        {"title": "OpenStax Physics", "url": "https://openstax.org/rotational", "content": "Clean problem"},
+                    ],
+                },
+            )
+
+        mock_session.post.side_effect = fake_post
+        monkeypatch.setattr(web_ops, "_get_http_session", lambda: mock_session)
+        monkeypatch.setattr(web_ops, "_search_tier2_ddg", lambda *a, **k: None)
+        monkeypatch.setattr(web_ops, "_search_tier3_ddg_html", lambda *a, **k: None)
+
+        res = web_search("find me a really hard rotational mechanics physics problem")
+        assert res["ok"] is True
+        assert res["search_depth"] == "advanced"
+        assert res.get("relaxed_query")
+        assert "scribd.com" in captured_payloads[0].get("exclude_domains", [])
+        # Paywall item filtered out in favor of clean OpenStax result
+        assert len(res["items"]) == 1
+        assert res["items"][0]["domain"] == "openstax.org"
+
+        # cache_bust=True must bypass cached entry
+        calls_before = len(captured_payloads)
+        res_bust = web_search("find me a really hard rotational mechanics physics problem", cache_bust=True)
+        assert res_bust["ok"] is True
+        assert res_bust["cached"] is False
+        assert len(captured_payloads) > calls_before
+
+    def test_transient_503_retry_in_tavily(self, monkeypatch):
+        monkeypatch.setattr(web_ops, "_get_tavily_api_key", lambda: "tvly-test-key")
+        monkeypatch.setattr(web_ops.time, "sleep", lambda _s: None)
+        mock_session = MagicMock()
+        mock_session.post.side_effect = [
+            SimpleNamespace(status_code=503, json=lambda: {}, text="Service Unavailable"),
+            SimpleNamespace(
+                status_code=200,
+                json=lambda: {
+                    "results": [{"title": "Recovered", "url": "https://example.org/ok", "content": "Worked after retry"}]
+                },
+            ),
+        ]
+        monkeypatch.setattr(web_ops, "_get_http_session", lambda: mock_session)
+
+        res = web_search("quantum mechanics perturbation theory")
+        assert res["ok"] is True
+        assert res["engine"] == "tavily"
+        assert mock_session.post.call_count == 2
 
 
 class TestFetchCascadeFocusSlicingAndCache:
@@ -411,3 +479,83 @@ class TestFetchCascadeFocusSlicingAndCache:
         assert res_toc["truncated"] is True
         assert "## Document Headings" in res_toc["content"]
         assert "## Response Projection" in res_toc["content"]
+
+        # Zero-match focus_query falls back cleanly to top sections + headings and sets focus_matched=False
+        res_nomatch = fetch_url(
+            "https://example.com/spec.md",
+            focus_query="quantum chromodynamics",
+            max_tokens=1000,
+        )
+        assert res_nomatch["ok"] is True
+        assert res_nomatch["focus_matched"] is False
+        assert "did not match specific sections" in res_nomatch["content"]
+        assert "## Document Headings" in res_nomatch["content"]
+
+    def test_math_latex_preservation_and_js_wall_escalation_and_stackexchange_api(self, monkeypatch):
+        # 1. HTML math preservation rescues MathJax, KaTeX, Wikipedia fallback images, and Parsoid data-mw
+        math_html = (
+            "<html><body><article><h1>Rotational Mechanics</h1>"
+            "<p>Torque is <script type='math/tex'>\\tau = I \\alpha</script> and energy is "
+            "<span class='katex'><math><annotation encoding='application/x-tex'>K = \\frac{1}{2} I \\omega^2</annotation></math></span>.</p>"
+            "<p>Moment of inertia: <span class='mwe-math-element'>"
+            "<img class='mwe-math-fallback-image-display' alt='{\\displaystyle I = \\int r^2 dm}'/></span></p>"
+            "<p>Force: <math class='mwe-math-element mwe-math-element-inline' "
+            "data-mw='{\"name\":\"math\",\"body\":{\"extsrc\":\"\\\\mathbf{F} = m\\\\mathbf{a}\"}}'><mrow/></math></p>"
+            "</article></body></html>"
+        )
+        md_math = web_ops._html_to_markdown_bs4(math_html)
+        assert "$\\tau = I \\alpha$" in md_math
+        assert "$K = \\frac{1}{2} I \\omega^2$" in md_math
+        assert "$$I = \\int r^2 dm$$" in md_math
+        assert "$\\mathbf{F} = m\\mathbf{a}$" in md_math
+
+        # 2. JS-disabled interstitial (> 250 chars) must be rejected and escalated
+        js_wall = (
+            "JavaScript is disabled in your browser. Please enable JavaScript to proceed. "
+            "A required part of this site could not load. Please check your connection, "
+            "disable any ad blockers, or try using a different browser to view this content."
+        )
+        assert len(js_wall) > 200
+        assert web_ops._is_valid_extracted_content(js_wall, min_chars=200) is False
+
+        # 3. StackExchange fast-path returns clean Q&A with intact LaTeX
+        mock_session = MagicMock()
+
+        def fake_se_get(url, **kwargs):
+            if "/answers" in url:
+                return SimpleNamespace(
+                    status_code=200,
+                    json=lambda: {
+                        "items": [
+                            {
+                                "is_accepted": True,
+                                "score": 14,
+                                "body": "<p>Use substitution $u = \\sin x$ to get $\\frac{\\pi}{4}$.</p>",
+                            }
+                        ]
+                    },
+                )
+            return SimpleNamespace(
+                status_code=200,
+                json=lambda: {
+                    "items": [
+                        {
+                            "title": "Evaluate a tricky integral",
+                            "score": 9,
+                            "tags": ["calculus", "integration"],
+                            "body": "<p>Find $\\int_0^{\\pi/2} \\frac{dx}{1 + \\tan x}$.</p>",
+                        }
+                    ]
+                },
+            )
+
+        mock_session.get.side_effect = fake_se_get
+        monkeypatch.setattr(web_ops, "_get_http_session", lambda: mock_session)
+        monkeypatch.setattr(web_ops, "validate_url_ssrf", lambda *a, **k: None)
+
+        res_se = fetch_url("https://math.stackexchange.com/questions/999999/evaluate-a-tricky-integral")
+        assert res_se["ok"] is True
+        assert res_se["tier"] == "stackexchange_api"
+        assert "Evaluate a tricky integral" in res_se["content"]
+        assert "\\int_0^{\\pi/2}" in res_se["content"]
+        assert "Accepted Answer (Score: 14)" in res_se["content"]

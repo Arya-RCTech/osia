@@ -26,7 +26,7 @@
         "nvidia": {
             "api_key_env": "NVIDIA_API_KEY"
         },
-        "koboldcpp": {
+        "llama_server": {
             "api_key_env": null
         }
     },
@@ -122,11 +122,11 @@
             "tpd_limit": 5000000
         },
         "gemma-4-12b-qat": {
-            "provider": "koboldcpp",
+            "provider": "llama_server",
             "display_name": "Gemma 4 12B (QAT)",
             "multimodal": true,
             "max_context_tokens": 32768,
-            "rag_budget_tokens": 2000,
+            "rag_budget_tokens": 800,
             "max_output_tokens": 8192,
             "attachment_max_tokens": 8192,
             "rpm_limit": 9999,
@@ -143,20 +143,20 @@
             "gpulayers": 50,
             "jinja": true,
             "jinja_tools": true,
-            "jinjathink": "false",
             "chat_template_file": "gemma4_prefix_stable.jinja",
-            "swapadding": 4096,
+            "draft_max": 4,
             "quantkv": "q8_0",
-            "batchsize": 1024
+            "batchsize": 1024,
+            "ubatchsize": 512
         },
         "Ternary-Bonsai-2.5": {
-            "provider": "koboldcpp",
+            "provider": "llama_server",
             "display_name": "Ternary-Bonsai-2.5",
             "multimodal": true,
             "max_context_tokens": 32768,
             "rag_budget_tokens": 800,
             "max_output_tokens": 8192,
-            "attachment_max_tokens": 4000,
+            "attachment_max_tokens": 6000,
             "rpm_limit": 9999,
             "tpm_limit": 1000000,
             "tpd_limit": 5000000,
@@ -165,6 +165,7 @@
             "routable": false,
             "port": 5004,
             "gguf_filename": "Ternary-Bonsai-2.5-27B-Q2_0-mtp.gguf",
+            "mmproj_filename": "Ternary-Bonsai-2.5-27B-mmproj-Q8_0.gguf",
             "gpulayers": 99,
             "jinja": true,
             "jinja_tools": true,
@@ -172,13 +173,18 @@
             "usemtp": true,
             "draft_max": 2,
             "quantkv": "q8_0",
-            "batchsize": 1024,
+            "windows_flashattention": true,
+            "batchsize": 512,
+            "ubatchsize": 256,
             "extra_flags": [
                 "--noshift"
+            ],
+            "llama_extra_flags": [
+                "--min-p 0"
             ]
         },
         "Embedder": {
-            "provider": "koboldcpp",
+            "provider": "llama_server",
             "display_name": "Harrier OSS Embedding",
             "max_context_tokens": 8192,
             "rag_budget_tokens": 0,
@@ -190,6 +196,31 @@
             "port": 5003,
             "gguf_filename": "harrier-oss-v1-0.6b.Q8_0.gguf",
             "gpulayers": 0
+        },
+        "Unlimited-OCR": {
+            "provider": "llama_server",
+            "display_name": "Unlimited-OCR v1 (Q5_K_M)",
+            "multimodal": true,
+            "max_context_tokens": 16384,
+            "rag_budget_tokens": 0,
+            "max_output_tokens": 4096,
+            "attachment_max_tokens": 0,
+            "rpm_limit": 9999,
+            "tpm_limit": 1000000,
+            "tpd_limit": 5000000,
+            "supports_thinking": false,
+            "routable": false,
+            "port": 5005,
+            "gguf_filename": "Unlimited-OCR-Q5_K_M.gguf",
+            "mmproj_filename": "mmproj-Unlimited-OCR-F16.gguf",
+            "gpulayers": 99,
+            "jinja": false,
+            "jinja_tools": false,
+            "visionmaxres": 2048,
+            "extra_flags": [
+                "--noflashattention",
+                "--noshift"
+            ]
         },
         "nvidia/nemotron-3-super-120b-a12b": {
             "provider": "nvidia",

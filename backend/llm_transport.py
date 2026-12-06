@@ -76,7 +76,7 @@ def _sanitize_kobold_messages(model_id: str, messages: list, thinking: bool) -> 
                 for part in content:
                     if isinstance(part, dict) and part.get("type") == "text" and isinstance(part.get("text"), str):
                         part["text"] = _neutralize_gemma_control_tokens(part["text"])
-        if not thinking:
+        if not thinking and "bonsai" not in model_id.lower() and "gemma" not in model_id.lower():
             new_msg.pop("reasoning_content", None)
         payload_messages.append(new_msg)
     return payload_messages
@@ -84,9 +84,23 @@ def _sanitize_kobold_messages(model_id: str, messages: list, thinking: bool) -> 
 
 class LLMTransport:
     def __init__(self, groq_key=None, gemini_client=None, google_client=None):
+        self.groq_client = None
+        self.google_client = None
+        self.gemini_client = None
+        self._last_kobold_payload_fp = None
+        self._kobold_async_client: httpx.AsyncClient | None = None
+        self._active_thread_id: int | None = None
+        self.reload_clients(
+            groq_key=groq_key,
+            gemini_client=gemini_client,
+            google_client=google_client,
+        )
+
+    def reload_clients(self, groq_key=None, gemini_client=None, google_client=None):
+        """Hot-reload cloud API clients from the encrypted secrets vault without restart."""
         if not groq_key:
             groq_key = registry.get_api_key("groq")
-        self.groq_client = Groq(api_key=groq_key)
+        self.groq_client = Groq(api_key=groq_key) if groq_key else None
 
         client = google_client or gemini_client
         if client is None:
@@ -99,20 +113,19 @@ class LLMTransport:
                     pass
         self.google_client = client
         self.gemini_client = client
-        self._last_kobold_payload_fp = None
 
     def call_sync(self, model_id, messages, thinking=False, tools=None):
         provider = registry.provider_for(model_id)
         if provider == "google":
             return self._call_google(model_id, messages, thinking, tools)
-        elif provider == "koboldcpp" or provider == "ollama":
+        elif provider in ("llama_server", "koboldcpp", "ollama"):
             return self._call_koboldcpp(model_id, messages, thinking, tools)
         else:
             return self._call_groq(model_id, messages, thinking, tools)
 
     def call_stream(self, model_id, messages, thinking=False, tools=None):
         provider = registry.provider_for(model_id)
-        if provider == "koboldcpp" or provider == "ollama":
+        if provider in ("llama_server", "koboldcpp", "ollama"):
             return self._call_koboldcpp_stream(model_id, messages, thinking, tools)
         elif provider == "google":
             return self._call_google_stream(model_id, messages, thinking, tools)
@@ -240,8 +253,24 @@ class LLMTransport:
         history = contents[:-1]
         last_message = contents[-1].parts if contents else [types.Part.from_text(text="")]
         
-        chat = client.chats.create(model=model_id, config=types.GenerateContentConfig(**config_kwargs), history=history)
-        response = chat.send_message(last_message)  # type: ignore  # type: ignore
+        import time as _t
+        max_attempts = 3
+        response = None
+        for attempt in range(1, max_attempts + 1):
+            try:
+                chat = client.chats.create(model=model_id, config=types.GenerateContentConfig(**config_kwargs), history=history)
+                response = chat.send_message(last_message)  # type: ignore
+                break
+            except Exception as e:
+                err_s = str(e).lower()
+                is_503 = ("503" in err_s or "unavailable" in err_s or "overloaded" in err_s)
+                if is_503 and attempt < max_attempts:
+                    backoff = 1.5 * attempt
+                    print(f"⏳ [llm_transport.py] Google sync 503 UNAVAILABLE on {model_id} (attempt {attempt}/{max_attempts}); retrying in {backoff:.1f}s...")
+                    _t.sleep(backoff)
+                    continue
+                raise
+        assert response is not None
         
         if response.function_calls:
             calls = []
@@ -273,6 +302,8 @@ class LLMTransport:
     _call_gemini = _call_google
 
     def _call_groq(self, model_id, messages, thinking=False, tools=None):
+        if self.groq_client is None:
+            raise RuntimeError("GROQ_API_KEY is not configured. Add it in Settings or use a local model.")
         max_out = registry.max_output_tokens(model_id)
         kwargs = {"messages": messages, "model": model_id, "max_tokens": max_out}
         from thinking_manager import apply_thinking_config_groq
@@ -369,7 +400,22 @@ class LLMTransport:
 
         port = registry.get_port(model_id)
         max_out = registry.max_output_tokens(model_id)
-        
+
+        # Auto-restore Gen 4 SSD KV/DeltaNet slot on boot, model switch, or thread switch
+        using_llama_server = False
+        try:
+            import llama_server_manager
+            if port and llama_server_manager.is_llama_server_enabled():
+                using_llama_server = True
+                await asyncio.to_thread(
+                    llama_server_manager.restore_slot_if_needed,
+                    model_id,
+                    port,
+                    getattr(self, "_active_thread_id", None),
+                )
+        except Exception:
+            pass
+
         payload_messages = _sanitize_kobold_messages(model_id, messages, thinking)
 
         payload = {
@@ -380,6 +426,9 @@ class LLMTransport:
             "top_k": 64,
             "max_tokens": max_out
         }
+        if using_llama_server:
+            payload["cache_prompt"] = True
+            payload["id_slot"] = 0
         
         from thinking_manager import apply_thinking_config_koboldcpp
         apply_thinking_config_koboldcpp(model_id, payload, thinking)
@@ -390,126 +439,204 @@ class LLMTransport:
         import time
         t_kobold_start = time.perf_counter()
         endpoint = f"http://127.0.0.1:{port}/v1/chat/completions"
-        timeout = httpx.Timeout(connect=120.0, read=120.0, write=10.0, pool=10.0)
+        # 300s read timeout prevents premature abort on large cold prefills;
+        # reusing a persistent verify=False client on loopback skips ~195ms Windows
+        # SSL certificate-store initialization per request.
+        timeout = httpx.Timeout(connect=120.0, read=300.0, write=15.0, pool=15.0)
 
         if os.environ.get("OSIA_DEBUG_KV_DIFF") == "1":
             self._debug_log_kobold_payload_diff(model_id, payload)
 
         try:
-            async with httpx.AsyncClient(timeout=timeout) as client:
-                print(f"⏱️ [llm_transport.py] Kobold request started at: {time.perf_counter() - t_kobold_start:.3f}s")
-                async with client.stream("POST", endpoint, json=payload) as response:
-                    response.raise_for_status()
-                    first_chunk = True
-                    in_reasoning = False
-                    tool_calls_buffer = {}
-                    consecutive_channel_tags = 0
-                    _channel_tag_re = re.compile(r"<\|?channel>(?:thought)?|</?channel\|?>", re.IGNORECASE)
+            client = self._kobold_async_client
+            if client is None or client.is_closed:
+                # 15s keepalive_expiry closes idle loopback sockets before llama-server drops them,
+                # eliminating Windows asyncio WinError 10054 ProactorBasePipeTransport tracebacks.
+                client = httpx.AsyncClient(
+                    verify=False,
+                    timeout=timeout,
+                    limits=httpx.Limits(max_keepalive_connections=4, keepalive_expiry=15.0),
+                )
+                self._kobold_async_client = client
+            print(f"⏱️ [llm_transport.py] Local LLM request started at: {time.perf_counter() - t_kobold_start:.3f}s")
+            async with client.stream("POST", endpoint, json=payload, timeout=timeout) as response:
+                response.raise_for_status()
+                first_chunk = True
+                # When Bonsai/Qwen templates open '<think>\n' inside add_generation_prompt,
+                # llama-server may stream reasoning tokens inside delta.content up to '</think>'.
+                in_reasoning = False
+                is_qwen_think_prompt = bool(
+                    thinking and ("bonsai" in model_id.lower() or "qwen" in model_id.lower())
+                )
+                in_inline_think = False
+                inline_think_checked = False
+                inline_buf = ""
+                tool_calls_buffer = {}
+                consecutive_channel_tags = 0
+                _channel_tag_re = re.compile(r"<\|?channel>(?:thought)?|</?channel\|?>", re.IGNORECASE)
 
-                    async for line in response.aiter_lines():
-                        if first_chunk:
-                            print(f"⏱️ [llm_transport.py] First Kobold chunk received at: {time.perf_counter() - t_kobold_start:.3f}s")
-                            first_chunk = False
-                        if not line or line == "data: [DONE]":
-                            continue
-                        if line.startswith("data: "):
-                            line = line[6:]
-                        try: 
-                            data = json.loads(line)
-                        except json.JSONDecodeError:
-                            continue
-                        
-                        choices = data.get("choices", [])
-                        if not choices:
-                            continue
-                            
-                        delta = choices[0].get("delta", {})
-                        
-                        if "tool_calls" in delta and delta["tool_calls"]:
-                            if in_reasoning:
-                                yield "\n<channel|>\n"
-                                in_reasoning = False
-                            for tc in delta["tool_calls"]:
-                                idx = tc.get("index", 0)
-                                if idx not in tool_calls_buffer:
-                                    call_id = tc.get("id") or f"call_{idx}_{int(time.time()*1000)}"
-                                    fn = tc.get("function", {})
-                                    name = fn.get("name", "") if isinstance(fn, dict) else ""
-                                    args = fn.get("arguments", "") if isinstance(fn, dict) else ""
-                                    tool_calls_buffer[idx] = {
-                                        "id": call_id,
-                                        "type": "function",
-                                        "name": name,
-                                        "arguments": args
-                                    }
-                                else:
-                                    if tc.get("id") and not tool_calls_buffer[idx]["id"]:
-                                        tool_calls_buffer[idx]["id"] = tc["id"]
-                                    fn = tc.get("function", {})
-                                    if isinstance(fn, dict):
-                                        if fn.get("name"):
-                                            tool_calls_buffer[idx]["name"] += fn["name"]
-                                        if fn.get("arguments"):
-                                            tool_calls_buffer[idx]["arguments"] += fn["arguments"]
-                            continue
-                            
-                        content = delta.get("content", "")
-                        reasoning = delta.get("reasoning_content", "")
+                async for line in response.aiter_lines():
+                    if first_chunk:
+                        print(f"⏱️ [llm_transport.py] First local chunk received at: {time.perf_counter() - t_kobold_start:.3f}s")
+                        first_chunk = False
+                    if not line or line == "data: [DONE]":
+                        continue
+                    if line.startswith("data: "):
+                        line = line[6:]
+                    try:
+                        data = json.loads(line)
+                    except json.JSONDecodeError:
+                        continue
 
-                        # Degenerate Gemma 4 channel-tag repetition loop guard
-                        chunk_for_guard = reasoning or content
-                        if chunk_for_guard:
-                            if _channel_tag_re.search(chunk_for_guard):
-                                remainder = _channel_tag_re.sub("", chunk_for_guard).strip()
-                                if not remainder:
-                                    consecutive_channel_tags += 1
-                                    if consecutive_channel_tags >= 4:
-                                        print("⚠️ [llm_transport.py] Aborting degenerate Gemma 4 <|channel> repetition loop.")
-                                        break
-                                    continue
-                                else:
-                                    consecutive_channel_tags = 0
-                            elif chunk_for_guard.strip():
-                                consecutive_channel_tags = 0
-                        
-                        if reasoning:
-                            if not in_reasoning:
-                                if reasoning.strip():
-                                    yield f"<|channel>thought\n{reasoning}"
-                                    in_reasoning = True
-                            else:
-                                yield reasoning
-                        elif content:
-                            if in_reasoning:
-                                yield f"\n<channel|>\n{content}"
-                                in_reasoning = False
-                            else:
-                                yield content
+                    choices = data.get("choices", [])
+                    if not choices:
+                        continue
 
-                    if in_reasoning:
-                        yield "\n<channel|>\n"
-                        in_reasoning = False
+                    delta = choices[0].get("delta", {})
 
-                    # Consolidate and yield all buffered tool calls
-                    if tool_calls_buffer:
-                        calls = []
-                        for idx in sorted(tool_calls_buffer.keys()):
-                            entry = tool_calls_buffer[idx]
-                            raw_args = entry["arguments"]
-                            parsed_args = _parse_tool_args_safely(raw_args)
-
-                            calls.append({
-                                "id": entry["id"] or f"call_{idx}",
-                                "type": "function",
-                                "function": {
-                                    "name": entry["name"],
-                                    "arguments": parsed_args,
-                                    "raw_arguments": raw_args,
+                    if "tool_calls" in delta and delta["tool_calls"]:
+                        if in_inline_think and inline_buf:
+                            yield inline_buf.replace("</think>", "")
+                            inline_buf = ""
+                        if in_reasoning or in_inline_think:
+                            yield "\n<channel|>\n"
+                            in_reasoning = False
+                            in_inline_think = False
+                        for tc in delta["tool_calls"]:
+                            idx = tc.get("index", 0)
+                            if idx not in tool_calls_buffer:
+                                call_id = tc.get("id") or f"call_{idx}_{int(time.time()*1000)}"
+                                fn = tc.get("function", {})
+                                name = fn.get("name", "") if isinstance(fn, dict) else ""
+                                args = fn.get("arguments", "") if isinstance(fn, dict) else ""
+                                tool_calls_buffer[idx] = {
+                                    "id": call_id,
+                                    "type": "function",
+                                    "name": name,
+                                    "arguments": args
                                 }
-                            })
-                        yield {"tool_calls": calls}
+                            else:
+                                if tc.get("id") and not tool_calls_buffer[idx]["id"]:
+                                    tool_calls_buffer[idx]["id"] = tc["id"]
+                                fn = tc.get("function", {})
+                                if isinstance(fn, dict):
+                                    if fn.get("name"):
+                                        tool_calls_buffer[idx]["name"] += fn["name"]
+                                    if fn.get("arguments"):
+                                        tool_calls_buffer[idx]["arguments"] += fn["arguments"]
+                        continue
+
+                    content = delta.get("content", "")
+                    reasoning = delta.get("reasoning_content", "")
+
+                    # Degenerate Gemma 4 channel-tag repetition loop guard
+                    chunk_for_guard = reasoning or content
+                    if chunk_for_guard:
+                        if _channel_tag_re.search(chunk_for_guard):
+                            remainder = _channel_tag_re.sub("", chunk_for_guard).strip()
+                            if not remainder:
+                                consecutive_channel_tags += 1
+                                if consecutive_channel_tags >= 4:
+                                    print("⚠️ [llm_transport.py] Aborting degenerate Gemma 4 <|channel> repetition loop.")
+                                    break
+                                continue
+                            else:
+                                consecutive_channel_tags = 0
+                        elif chunk_for_guard.strip():
+                            consecutive_channel_tags = 0
+
+                    if reasoning:
+                        inline_think_checked = True
+                        if not in_reasoning:
+                            if reasoning.strip():
+                                yield f"<|channel>thought\n{reasoning}"
+                                in_reasoning = True
+                        else:
+                            yield reasoning
+                    elif content:
+                        if in_reasoning:
+                            yield f"\n<channel|>\n{content}"
+                            in_reasoning = False
+                            continue
+
+                        if is_qwen_think_prompt and not inline_think_checked:
+                            inline_buf += content
+                            if len(inline_buf.strip()) < 8 and "</think>" not in inline_buf:
+                                continue
+                            inline_think_checked = True
+                            stripped_start = re.sub(r"^\s*<think>\s*", "", inline_buf)
+                            if stripped_start.lstrip().startswith("</think>"):
+                                after = re.sub(r"^\s*</think>\s*", "", stripped_start)
+                                inline_buf = ""
+                                if after:
+                                    yield after
+                                continue
+                            if "</think>" in stripped_start:
+                                t_part, c_part = stripped_start.split("</think>", 1)
+                                inline_buf = ""
+                                if t_part.strip():
+                                    yield f"<|channel>thought\n{t_part.strip()}\n<channel|>\n"
+                                if c_part.lstrip("\n"):
+                                    yield c_part.lstrip("\n")
+                                continue
+                            in_inline_think = True
+                            inline_buf = ""
+                            yield f"<|channel>thought\n{stripped_start}"
+                            continue
+
+                        if in_inline_think:
+                            inline_buf += content
+                            if "</think>" in inline_buf:
+                                t_part, c_part = inline_buf.split("</think>", 1)
+                                inline_buf = ""
+                                in_inline_think = False
+                                if t_part:
+                                    yield t_part
+                                yield "\n<channel|>\n"
+                                if c_part.lstrip("\n"):
+                                    yield c_part.lstrip("\n")
+                            elif len(inline_buf) > 12:
+                                safe, inline_buf = inline_buf[:-8], inline_buf[-8:]
+                                yield safe
+                            continue
+
+                        yield content
+
+                if in_inline_think:
+                    if inline_buf:
+                        yield inline_buf.replace("</think>", "")
+                    yield "\n<channel|>\n"
+                    in_inline_think = False
+                elif inline_buf:
+                    yield inline_buf
+
+                if in_reasoning:
+                    yield "\n<channel|>\n"
+                    in_reasoning = False
+
+                # Consolidate and yield all buffered tool calls
+                if tool_calls_buffer:
+                    calls = []
+                    for idx in sorted(tool_calls_buffer.keys()):
+                        entry = tool_calls_buffer[idx]
+                        raw_args = entry["arguments"]
+                        parsed_args = _parse_tool_args_safely(raw_args)
+
+                        calls.append({
+                            "id": entry["id"] or f"call_{idx}",
+                            "type": "function",
+                            "function": {
+                                "name": entry["name"],
+                                "arguments": parsed_args,
+                                "raw_arguments": raw_args,
+                            }
+                        })
+                    yield {"tool_calls": calls}
         except Exception as e:
-            print(f"⚠️ [llm_transport.py] Kobold stream error on {model_id}: {e}")
+            err_detail = f"{type(e).__name__}: {e}" if str(e) else type(e).__name__
+            print(f"⚠️ [llm_transport.py] Kobold stream error on {model_id}: {err_detail}")
+            if not str(e):
+                raise RuntimeError(err_detail) from e
             raise
  
  
@@ -576,58 +703,77 @@ class LLMTransport:
         
         import time
         t_google_start = time.perf_counter()
-        
-        try:
-            chat = client.chats.create(model=model_id, config=types.GenerateContentConfig(**config_kwargs), history=history)
-            print(f"⏱️ [llm_transport.py] Google chat created at: {time.perf_counter() - t_google_start:.3f}s")
-            response = chat.send_message_stream(last_message)  # type: ignore
-            print(f"⏱️ [llm_transport.py] Google stream requested at: {time.perf_counter() - t_google_start:.3f}s")
-            
-            first_chunk = True
-            for chunk in response:
-                if first_chunk:
-                    print(f"⏱️ [llm_transport.py] First Google chunk received at: {time.perf_counter() - t_google_start:.3f}s")
-                    first_chunk = False
-                
-                if chunk.function_calls:
-                    calls = []
-                    for i, fc in enumerate(chunk.function_calls):
-                        calls.append({
-                            "id": f"call_google_{i}_{int(time.time()*1000)}",
-                            "type": "function",
-                            "function": {
-                                "name": fc.name,
-                                "arguments": fc.args or {}
-                            }
-                        })
-                    yield {"tool_calls": calls}
-                
-                if chunk.candidates and chunk.candidates[0].content and chunk.candidates[0].content.parts:
-                    text_parts = []
-                    allow_thoughts = bool(thinking and registry.supports_thinking(model_id))
-                    for p in chunk.candidates[0].content.parts:
-                        is_thought = getattr(p, 'thought', False)
-                        p_text = getattr(p, 'text', '')
-                        if is_thought:
-                            if allow_thoughts:
-                                thought_content = is_thought if isinstance(is_thought, str) else p_text
-                                if thought_content:
-                                    text_parts.append(f"<|channel>thought\n{thought_content}\n<channel|>\n")
-                        elif p_text:
-                            text_parts.append(p_text)
-                    if text_parts:
-                        yield "".join(text_parts)
-        except Exception as e:
-            err_str = str(e).lower()
-            if "429" in err_str or "resource_exhausted" in err_str or "rate limit" in err_str:
-                from dispatch_manager import dispatch_manager
-                dispatch_manager.mark_cooldown(model_id, 60.0, "Google 429 Resource Exhausted")
-            print(f"⚠️ [llm_transport.py] Google stream error on {model_id}: {e}")
-            raise
+        max_attempts = 3
+
+        for attempt in range(1, max_attempts + 1):
+            yielded_any = False
+            try:
+                chat = client.chats.create(model=model_id, config=types.GenerateContentConfig(**config_kwargs), history=history)
+                if attempt == 1:
+                    print(f"⏱️ [llm_transport.py] Google chat created at: {time.perf_counter() - t_google_start:.3f}s")
+                response = chat.send_message_stream(last_message)  # type: ignore
+                if attempt == 1:
+                    print(f"⏱️ [llm_transport.py] Google stream requested at: {time.perf_counter() - t_google_start:.3f}s")
+
+                first_chunk = True
+                for chunk in response:
+                    if first_chunk:
+                        print(f"⏱️ [llm_transport.py] First Google chunk received at: {time.perf_counter() - t_google_start:.3f}s")
+                        first_chunk = False
+
+                    if chunk.function_calls:
+                        calls = []
+                        for i, fc in enumerate(chunk.function_calls):
+                            calls.append({
+                                "id": f"call_google_{i}_{int(time.time()*1000)}",
+                                "type": "function",
+                                "function": {
+                                    "name": fc.name,
+                                    "arguments": fc.args or {}
+                                }
+                            })
+                        yielded_any = True
+                        yield {"tool_calls": calls}
+
+                    if chunk.candidates and chunk.candidates[0].content and chunk.candidates[0].content.parts:
+                        text_parts = []
+                        allow_thoughts = bool(thinking and registry.supports_thinking(model_id))
+                        for p in chunk.candidates[0].content.parts:
+                            is_thought = getattr(p, 'thought', False)
+                            p_text = getattr(p, 'text', '')
+                            if is_thought:
+                                if allow_thoughts:
+                                    thought_content = is_thought if isinstance(is_thought, str) else p_text
+                                    if thought_content:
+                                        text_parts.append(f"<|channel>thought\n{thought_content}\n<channel|>\n")
+                            elif p_text:
+                                text_parts.append(p_text)
+                        if text_parts:
+                            yielded_any = True
+                            yield "".join(text_parts)
+                return
+            except Exception as e:
+                err_str = str(e).lower()
+                is_transient_503 = ("503" in err_str or "unavailable" in err_str or "overloaded" in err_str)
+                if is_transient_503 and not yielded_any and attempt < max_attempts:
+                    backoff = 1.5 * attempt
+                    print(f"⏳ [llm_transport.py] Google 503 UNAVAILABLE on {model_id} (attempt {attempt}/{max_attempts}); retrying in {backoff:.1f}s...")
+                    time.sleep(backoff)
+                    continue
+                if "429" in err_str or "resource_exhausted" in err_str or "rate limit" in err_str:
+                    from dispatch_manager import dispatch_manager
+                    dispatch_manager.mark_cooldown(model_id, 60.0, "Google 429 Resource Exhausted")
+                elif is_transient_503:
+                    from dispatch_manager import dispatch_manager
+                    dispatch_manager.mark_cooldown(model_id, 30.0, "Google 503 Unavailable")
+                print(f"⚠️ [llm_transport.py] Google stream error on {model_id}: {e}")
+                raise
 
     _call_gemini_stream = _call_google_stream
 
     def _call_groq_stream(self, model_id, messages, thinking=False, tools=None):
+        if self.groq_client is None:
+            raise RuntimeError("GROQ_API_KEY is not configured. Add it in Settings or use a local model.")
         max_out = registry.max_output_tokens(model_id)
         kwargs = {"messages": messages, "model": model_id, "max_tokens": max_out, "stream": True}
         from thinking_manager import apply_thinking_config_groq
@@ -740,7 +886,7 @@ class LLMTransport:
             return ""
 
         provider = registry.provider_for(model_id)
-        if provider == "koboldcpp" or provider == "ollama":
+        if provider in ("llama_server", "koboldcpp", "ollama"):
             if not ensure_model_running(model_id):
                 return ""
             port = registry.get_port(model_id)
@@ -778,5 +924,7 @@ class LLMTransport:
             resp = chat.send_message(last_message)
             return resp.text
         else:
+            if self.groq_client is None:
+                return ""
             completion = self.groq_client.chat.completions.create(messages=messages, model=model_id, max_tokens=max_tokens)
             return completion.choices[0].message.content

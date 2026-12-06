@@ -934,6 +934,120 @@ class DocRAGEngine:
             return ""
         return " OR ".join(f'"{tok}"' for tok in tokens)
 
+    def _try_range_lookup(
+        self, file_hash: str, query: str, top_k: int = 3
+    ) -> Optional[RetrievalResult]:
+        """
+        Deterministic sequential retrieval for explicit page ranges (e.g. 'pages 6-9')
+        or numbered item/question ranges (e.g. 'solve questions 42-60', 'Q42 to Q60').
+        Vector/BM25 top-K search misses intermediate numbers in a range; this fetches
+        the contiguous parent_chunks span in exact document order.
+        """
+        q_low = query.lower()
+        page_range_m = re.search(
+            r"\b(?:pages?|pp\.?)\s*(\d{1,4})\s*(?:-|–|—|to|through)\s*(\d{1,4})\b",
+            q_low,
+        )
+        single_page_m = None if page_range_m else re.search(r"\bpage\s*(\d{1,4})\b", q_low)
+
+        item_range_m = re.search(
+            r"\b(?:questions?|qs?|problems?|items?|exercises?|nos?\.?|numbers?)\s*#?\s*(\d{1,4})\s*(?:-|–|—|to|through)\s*#?\s*(\d{1,4})\b",
+            q_low,
+        )
+        if not item_range_m and not page_range_m and not single_page_m:
+            if re.search(r"\b(?:solve|answer|explain|list|show|do|complete)\b", q_low):
+                item_range_m = re.search(r"\b(\d{1,4})\s*(?:-|–|—|to)\s*(\d{1,4})\b", q_low)
+
+        if not page_range_m and not single_page_m and not item_range_m:
+            return None
+
+        try:
+            with self._lock:
+                with sqlite3.connect(self.db_path) as conn:
+                    cursor = conn.cursor()
+                    cursor.execute(
+                        """
+                        SELECT parent_id, file_hash, section_index, breadcrumb, heading, content, token_count
+                        FROM parent_chunks
+                        WHERE file_hash = ?
+                        ORDER BY section_index ASC
+                        """,
+                        (file_hash,),
+                    )
+                    rows = cursor.fetchall()
+        except Exception as e:
+            print(f"⚠️ DocRAGEngine: range lookup SQLite read failed: {e}")
+            return None
+
+        if not rows:
+            return None
+
+        max_span = max(int(top_k or 3), 6)
+        selected_rows: List[Tuple[Any, ...]] = []
+
+        if page_range_m or single_page_m:
+            if page_range_m:
+                start_p, end_p = int(page_range_m.group(1)), int(page_range_m.group(2))
+            else:
+                assert single_page_m is not None
+                start_p = end_p = int(single_page_m.group(1))
+            if start_p > end_p:
+                start_p, end_p = end_p, start_p
+            target_pages = set(range(start_p, min(end_p, start_p + 20) + 1))
+            for row in rows:
+                heading_str = f"{row[3] or ''} {row[4] or ''}"
+                pm = re.search(r"\bPage\s+(\d{1,4})\b", heading_str, flags=re.IGNORECASE)
+                if pm and int(pm.group(1)) in target_pages:
+                    selected_rows.append(row)
+        elif item_range_m:
+            start_n, end_n = int(item_range_m.group(1)), int(item_range_m.group(2))
+            if start_n > end_n:
+                start_n, end_n = end_n, start_n
+            # Ignore year ranges like 2020-2025
+            if start_n >= 1900 or (end_n - start_n) > 100:
+                return None
+            target_nums = set(range(start_n, end_n + 1))
+            num_pat = re.compile(r"(?m)^\s*(?:Q\.?\s*)?(\d{1,4})\s*[\.\):]")
+            matched_indices: List[int] = []
+            for idx, row in enumerate(rows):
+                content_str = str(row[5] or "")
+                found_in_chunk = {int(m.group(1)) for m in num_pat.finditer(content_str)}
+                if found_in_chunk & target_nums:
+                    matched_indices.append(idx)
+            if matched_indices:
+                lo, hi = matched_indices[0], matched_indices[-1]
+                selected_rows = rows[lo : hi + 1]
+
+        if not selected_rows:
+            return None
+
+        selected_rows = selected_rows[:max_span]
+        winning_parents: List[Dict[str, Any]] = [
+            {
+                "parent_id": row[0],
+                "file_hash": row[1],
+                "section_index": row[2],
+                "breadcrumb": row[3],
+                "heading": row[4],
+                "content": row[5],
+                "token_count": row[6],
+                "rrf_score": 1.0,
+            }
+            for row in selected_rows
+        ]
+        print(
+            f"🎯 [DocRAG Range] Matched {len(winning_parents)} sequential section(s) for query: {query!r}"
+        )
+        return RetrievalResult(
+            parent_chunks=winning_parents,
+            max_vector_sim=1.0,
+            fts_hit_count=len(winning_parents),
+            max_rrf_score=1.0,
+            is_relevant=True,
+            max_rerank_score=None,
+            reranked=False,
+        )
+
     def search(
         self,
         file_hash: str,
@@ -964,6 +1078,13 @@ class DocRAGEngine:
         fetch_k = max(PRE_RRF_LANE_TOP_K, top_k)
         rerank_enabled = ENABLE_DOC_RERANKER if use_reranker is None else bool(use_reranker)
         clean_query = query.strip()
+
+        # 0. Deterministic Page-Range / Numbered-Item Range Lookup (e.g. "questions 42-60", "pages 6-9")
+        if not corpus_wide:
+            range_result = self._try_range_lookup(file_hash, clean_query, top_k=top_k)
+            if range_result is not None:
+                return range_result
+
         vec_hits: List[Tuple[str, str, float, int]] = []  # (child_id, parent_id, sim, rank_vec)
         child_texts: Dict[str, str] = {}
         max_vec_sim = 0.0

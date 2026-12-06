@@ -42,9 +42,42 @@ class DispatchManager:
             return self._gemma_tokenizer
         with self._lock:
             if self._gemma_tokenizer is None and not self._gemma_tokenizer_failed:
+                os.environ["TOKENIZERS_PARALLELISM"] = "false"
+                os.environ["TRANSFORMERS_VERBOSITY"] = "error"
+                # Fast path: load Rust tokenizers.Tokenizer directly from tokenizer.json
+                # without importing transformers/torch (~400 MB RAM saved).
                 try:
-                    os.environ["TOKENIZERS_PARALLELISM"] = "false"
-                    os.environ["TRANSFORMERS_VERBOSITY"] = "error"
+                    from huggingface_hub import hf_hub_download
+                    from tokenizers import Tokenizer
+
+                    try:
+                        tok_path = hf_hub_download(
+                            repo_id="google/gemma-4-31B",
+                            filename="tokenizer.json",
+                            local_files_only=True,
+                        )
+                    except Exception:
+                        tok_path = hf_hub_download(
+                            repo_id="google/gemma-4-31B",
+                            filename="tokenizer.json",
+                            local_files_only=False,
+                        )
+                    rust_tok = Tokenizer.from_file(tok_path)
+
+                    class _FastRustTokenizerAdapter:
+                        def __init__(self, tok: Tokenizer):
+                            self._tok = tok
+
+                        def encode(self, text: str, **_) -> list[int]:
+                            return self._tok.encode(text).ids
+
+                    self._gemma_tokenizer = _FastRustTokenizerAdapter(rust_tok)
+                    print("✅ DispatchManager: Loaded google/gemma-4-31B fast Rust tokenizer.")
+                    return self._gemma_tokenizer
+                except Exception:
+                    pass
+
+                try:
                     from transformers import AutoTokenizer
                     self._gemma_tokenizer = AutoTokenizer.from_pretrained("google/gemma-4-31B")
                     print("✅ DispatchManager: Loaded google/gemma-4-31B tokenizer.")
