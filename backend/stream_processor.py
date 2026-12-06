@@ -27,6 +27,29 @@ _UNCLOSED_THINK_RE = re.compile(
     r"<think>|<\|?channel>thought",
     re.IGNORECASE,
 )
+_META_BLOCK_TAGS = (
+    "internal_scratchpad",
+    "scratchpad",
+    "thread_title",
+    "thread_naming",
+    "doc_description",
+)
+_META_OPEN_RE = re.compile(
+    r"<(" + "|".join(_META_BLOCK_TAGS) + r")>",
+    re.IGNORECASE,
+)
+_TOOL_STATIC_TAGS = (
+    "<|tool_call>",
+    "<|tool_call|>",
+    "<tool_call>",
+    "<tool_call|>",
+    "<|tool_response>",
+    "<tool_response|>",
+)
+_TOOL_STATIC_TAG_RE = re.compile(
+    "|".join(re.escape(t) for t in _TOOL_STATIC_TAGS),
+    re.IGNORECASE,
+)
 _STATIC_TAGS = (
     "<internal_scratchpad>",
     "<scratchpad>",
@@ -122,6 +145,129 @@ class StreamProcessor:
         return min(indices) if indices else -1
 
     @staticmethod
+    def _find_next_hidden_tag(raw_response: str, start: int = 0) -> tuple[int, str, str | None]:
+        """Find the earliest hidden tag at or after `start` (outside <think>/<|channel>thought blocks).
+
+        Returns `(abs_index, kind, tag_name)` where:
+          - `abs_index == -1`: no hidden tag found (or currently inside an unclosed think block)
+          - `kind == "meta"`: a skippable metadata block (`<thread_title>`, `<internal_scratchpad>`, etc.)
+          - `kind == "tool"`: a tool-call/response tag that terminates text streaming
+        """
+        if not raw_response or start >= len(raw_response):
+            return (-1, "", None)
+
+        if "<" in raw_response:
+            masked = _THINK_MASK_RE.sub(
+                lambda m: " " * len(m.group(0)),
+                raw_response,
+            )
+            if _UNCLOSED_THINK_RE.search(masked):
+                return (-1, "", None)
+        else:
+            masked = raw_response
+
+        best_idx = -1
+        best_kind = ""
+        best_tag: str | None = None
+
+        if "<" in masked[start:]:
+            for m in _META_OPEN_RE.finditer(masked, start):
+                idx = m.start()
+                prev_ch = masked[idx - 1] if idx > 0 else ""
+                if prev_ch not in ("`", '"', "'"):
+                    best_idx = idx
+                    best_kind = "meta"
+                    best_tag = m.group(1).lower()
+                    break
+
+            for m in _TOOL_STATIC_TAG_RE.finditer(masked, start):
+                idx = m.start()
+                prev_ch = masked[idx - 1] if idx > 0 else ""
+                if prev_ch not in ("`", '"', "'"):
+                    if best_idx == -1 or idx < best_idx:
+                        best_idx = idx
+                        best_kind = "tool"
+                        best_tag = None
+                    break
+
+        if ":" in masked[start:] and "{" in masked[start:]:
+            try:
+                from tools.tool_registry import tool_registry
+                all_names = list(tool_registry.get_all_tool_names())
+                aliases = list(getattr(tool_registry, "_tool_aliases", {}).keys())
+                tool_names = tuple(dict.fromkeys(all_names + aliases))
+            except Exception:
+                tool_names = _FALLBACK_TOOL_NAMES
+
+            if tool_names:
+                tool_re = _compile_tool_call_pattern(tool_names)
+                for m in tool_re.finditer(masked, start):
+                    idx = m.start()
+                    prev_ch = masked[idx - 1] if idx > 0 else ""
+                    if prev_ch not in ("`", '"', "'"):
+                        if best_idx == -1 or idx < best_idx:
+                            best_idx = idx
+                            best_kind = "tool"
+                            best_tag = None
+                        break
+
+        return (best_idx, best_kind, best_tag)
+
+    @staticmethod
+    def _advance_visible_chunks(
+        raw_response: str,
+        cursor: int,
+        final: bool = False,
+    ) -> tuple[list[str], int, bool]:
+        """Extract streamable visible chunks from `raw_response[cursor:]`.
+
+        Skips completed metadata blocks (`<thread_title>...</thread_title>`,
+        `<internal_scratchpad>...</internal_scratchpad>`, etc.) even when emitted
+        at the beginning or middle of a response, so subsequent answer text still
+        streams live to the UI.
+
+        Returns `(chunks_to_yield, new_cursor, hit_tool_tag)`.
+        """
+        out: list[str] = []
+        hit_tool = False
+
+        while cursor < len(raw_response):
+            idx, kind, tag_name = StreamProcessor._find_next_hidden_tag(raw_response, cursor)
+            if idx == -1:
+                if final:
+                    if cursor < len(raw_response):
+                        out.append(raw_response[cursor:])
+                        cursor = len(raw_response)
+                else:
+                    safe_end = max(cursor, len(raw_response) - 36)
+                    if safe_end > cursor:
+                        out.append(raw_response[cursor:safe_end])
+                        cursor = safe_end
+                break
+
+            if idx > cursor:
+                out.append(raw_response[cursor:idx])
+                cursor = idx
+
+            if kind == "tool":
+                hit_tool = True
+                break
+
+            # kind == "meta": wait for matching </tag_name> and skip past it
+            close_re = re.compile(rf"</{re.escape(tag_name or '')}>", re.IGNORECASE)
+            close_m = close_re.search(raw_response, cursor)
+            if close_m:
+                cursor = close_m.end()
+                # Swallow immediate blank lines separating a leading metadata block from the reply
+                while cursor < len(raw_response) and raw_response[cursor] in ("\r", "\n"):
+                    cursor += 1
+                continue
+            # Metadata tag is still streaming (unclosed): hold cursor until closing tag arrives
+            break
+
+        return out, cursor, hit_tool
+
+    @staticmethod
     def _extract_scratchpad(state, raw_response):
         internal_note_content = None
 
@@ -183,7 +329,7 @@ class StreamProcessor:
         has_tool_calls = False
         try:
             yielded_length = 0
-            indices = []
+            emitted_visible = False
             
             print(f"⏱️ [stream_processor.py] Before transport call at: {time.perf_counter() - t_sp_start:.3f}s")
 
@@ -199,11 +345,14 @@ class StreamProcessor:
                         continue
 
                     raw_response += chunk
-                    hidden_idx = StreamProcessor._find_hidden_tag_index(raw_response)
-                    if hidden_idx != -1:
-                        if hidden_idx > yielded_length:
-                            yield {"type": "chunk", "content": raw_response[yielded_length:hidden_idx]}
-                            yielded_length = hidden_idx
+                    ready_chunks, yielded_length, hit_tool = StreamProcessor._advance_visible_chunks(
+                        raw_response, yielded_length, final=False
+                    )
+                    for piece in ready_chunks:
+                        if piece:
+                            emitted_visible = True
+                            yield {"type": "chunk", "content": piece}
+                    if hit_tool:
                         try:
                             async for tail in ollama_gen:
                                 if isinstance(tail, dict) and "tool_calls" in tail:
@@ -215,18 +364,12 @@ class StreamProcessor:
                         except Exception:
                             pass
                         break
-                    else:
-                        safe_length = max(0, len(raw_response) - 36)
-                        if safe_length > yielded_length:
-                            yield {"type": "chunk", "content": raw_response[yielded_length:safe_length]}
-                            yielded_length = safe_length
             else:
                 sync_gen = transport.call_stream(model_id, messages, thinking, tools)
                 def _next_or_stop(gen):
                     try: return next(gen), False
                     except StopIteration: return None, True
                 while True:
-                    t_chunk_start = time.perf_counter()
                     chunk, done = await asyncio.to_thread(_next_or_stop, sync_gen)
                     if yielded_length == 0 and len(raw_response) == 0:
                         print(f"⏱️ [stream_processor.py] First gemini/groq chunk yielded at: {time.perf_counter() - t_sp_start:.3f}s")
@@ -238,11 +381,14 @@ class StreamProcessor:
                         continue
 
                     raw_response += chunk
-                    hidden_idx = StreamProcessor._find_hidden_tag_index(raw_response)
-                    if hidden_idx != -1:
-                        if hidden_idx > yielded_length:
-                            yield {"type": "chunk", "content": raw_response[yielded_length:hidden_idx]}
-                            yielded_length = hidden_idx
+                    ready_chunks, yielded_length, hit_tool = StreamProcessor._advance_visible_chunks(
+                        raw_response, yielded_length, final=False
+                    )
+                    for piece in ready_chunks:
+                        if piece:
+                            emitted_visible = True
+                            yield {"type": "chunk", "content": piece}
+                    if hit_tool:
                         def _drain(gen):
                             out_parts = []
                             extra_calls = []
@@ -261,19 +407,16 @@ class StreamProcessor:
                         except Exception:
                             pass
                         break
-                    else:
-                        safe_length = max(0, len(raw_response) - 36)
-                        if safe_length > yielded_length:
-                            yield {"type": "chunk", "content": raw_response[yielded_length:safe_length]}
-                            yielded_length = safe_length
+
+            tail_chunks, yielded_length, _ = StreamProcessor._advance_visible_chunks(
+                raw_response, yielded_length, final=True
+            )
+            for piece in tail_chunks:
+                if piece:
+                    emitted_visible = True
+                    yield {"type": "chunk", "content": piece}
 
             final_hidden_idx = StreamProcessor._find_hidden_tag_index(raw_response)
-            if final_hidden_idx == -1 and yielded_length < len(raw_response):
-                yield {"type": "chunk", "content": raw_response[yielded_length:]}
-                yielded_length = len(raw_response)
-            elif final_hidden_idx != -1 and yielded_length < final_hidden_idx:
-                yield {"type": "chunk", "content": raw_response[yielded_length:final_hidden_idx]}
-                yielded_length = final_hidden_idx
 
             from tools.tool_registry import tool_registry
 
@@ -317,6 +460,8 @@ class StreamProcessor:
                 user_visible_response = tool_registry.strip_gemma_tool_calls(user_visible_response)
 
             if not has_tool_calls:
+                if not emitted_visible and user_visible_response.strip():
+                    yield {"type": "chunk", "content": user_visible_response}
                 state.save_interaction(user_message, user_visible_response, internal_note_content, attachments=attachments)
                 interaction_saved = True
 

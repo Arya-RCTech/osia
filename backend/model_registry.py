@@ -252,6 +252,7 @@ class ModelRegistry:
         ordered_ids = [
             "gemma-4-12b-qat",
             "Ternary-Bonsai-2.5",
+            "Qwen3.5-9B",
             "gemini-3.8-flash",
             "Qwen3.8-27B-IQ3",
             "Qwen3.8-27B-Q2",

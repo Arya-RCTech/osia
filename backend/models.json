@@ -183,6 +183,37 @@
                 "--min-p 0"
             ]
         },
+        "Qwen3.5-9B": {
+            "provider": "llama_server",
+            "display_name": "Qwen 3.5 9B",
+            "multimodal": false,
+            "max_context_tokens": 16384,
+            "rag_budget_tokens": 800,
+            "max_output_tokens": 8192,
+            "attachment_max_tokens": 6000,
+            "rpm_limit": 9999,
+            "tpm_limit": 1000000,
+            "tpd_limit": 5000000,
+            "supports_thinking": true,
+            "thinking_level": "medium",
+            "routable": false,
+            "port": 5006,
+            "gguf_filename": "Qwen3.5-9B-UD-Q3_K_XL.gguf",
+            "gpulayers": 99,
+            "jinja": true,
+            "jinja_tools": true,
+            "chat_template_file": "bonsai_prefix_stable.jinja",
+            "quantkv": "q8_0",
+            "windows_flashattention": true,
+            "batchsize": 512,
+            "ubatchsize": 256,
+            "extra_flags": [
+                "--noshift"
+            ],
+            "llama_extra_flags": [
+                "--min-p 0"
+            ]
+        },
         "Embedder": {
             "provider": "llama_server",
             "display_name": "Harrier OSS Embedding",
