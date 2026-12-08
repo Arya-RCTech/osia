@@ -153,6 +153,7 @@ class ModelEntry(BaseModel):
     provider: str
     supports_thinking: bool
     multimodal: bool = False
+    max_context_tokens: int = 32768
     is_default: bool
 
 
@@ -171,6 +172,13 @@ async def lifespan(app: FastAPI):
     so we just call ContextEngine() with no arguments.
     """
     global engine
+    # Load persisted settings.json before ContextEngine / /api/v1/models so OSIA_MODELS_DIR
+    # and OSIA_LOW_RAM are applied immediately on boot (not lazily when Settings is opened).
+    try:
+        from app_settings import app_settings as _boot_settings
+        _boot_settings.get_all()
+    except Exception as e:
+        print(f"⚠️ Failed to preload app_settings on startup: {e}")
     engine = ContextEngine()
     
     # Pre-load the in-process GGUF embedding model & tokenizers in a background thread
@@ -339,6 +347,12 @@ async def cancel_chat():
     task = _active_stream_task
     if task is not None and not task.done():
         task.cancel()
+    try:
+        import llama_server_manager
+        tid = engine.current_thread_id if engine is not None else None
+        llama_server_manager.restore_slot_after_cancel(thread_id=tid)
+    except Exception:
+        pass
     print("🛑 [api.py] Active generation & tools cancelled by user.")
     return {"status": "cancelled"}
 
@@ -382,6 +396,11 @@ async def chat_stream(req: ChatRequest):
         except asyncio.CancelledError:
             request_cancel()
             cancel_all_pending()
+            try:
+                import llama_server_manager
+                llama_server_manager.restore_slot_after_cancel(thread_id=eng.current_thread_id)
+            except Exception:
+                pass
             print("⚠️ Client stream dropped / cancelled (Caught in API). Aborted active tools & released _chat_lock.")
             raise
 

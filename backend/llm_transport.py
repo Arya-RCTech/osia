@@ -90,6 +90,7 @@ class LLMTransport:
         self._last_kobold_payload_fp = None
         self._kobold_async_client: httpx.AsyncClient | None = None
         self._active_thread_id: int | None = None
+        self._last_local_n_tokens: int | None = None
         self.reload_clients(
             groq_key=groq_key,
             gemini_client=gemini_client,
@@ -133,8 +134,14 @@ class LLMTransport:
             return self._call_groq_stream(model_id, messages, thinking, tools)
 
     def _call_koboldcpp(self, model_id, messages, thinking=False, tools=None):
+        backend_label = "local LLM server"
+        try:
+            import llama_server_manager
+            backend_label = "llama-server" if llama_server_manager.is_llama_server_enabled() else "KoboldCpp"
+        except Exception:
+            pass
         if not ensure_model_running(model_id):
-            return f"Error: Failed to start KoboldCpp for {model_id}."
+            return f"Error: Failed to start {backend_label} for {model_id}."
 
         wake_gpu_clocks("high")
             
@@ -191,7 +198,7 @@ class LLMTransport:
                 
                 return content
         except Exception as e:
-            return f"Error connecting to local KoboldCpp ({e})."
+            return f"Error connecting to {backend_label} ({e})."
 
     def _call_google(self, model_id, messages, thinking=False, tools=None):
         client = getattr(self, "google_client", None) or getattr(self, "gemini_client", None)
@@ -391,9 +398,17 @@ class LLMTransport:
 
     async def _call_koboldcpp_stream(self, model_id, messages, thinking=False, tools=None):
         import asyncio
+        self._last_local_n_tokens = None
+        using_llama_server = False
+        try:
+            import llama_server_manager
+            using_llama_server = llama_server_manager.is_llama_server_enabled()
+        except Exception:
+            pass
+        backend_label = "llama-server" if using_llama_server else "KoboldCpp"
         model_ready = await asyncio.to_thread(ensure_model_running, model_id)
         if not model_ready:
-            raise RuntimeError(f"Failed to start KoboldCpp for {model_id}.")
+            raise RuntimeError(f"Failed to start {backend_label} for {model_id}.")
 
         # Poke amdgpu performance level before starting inference stream
         await asyncio.to_thread(wake_gpu_clocks, "high")
@@ -402,23 +417,21 @@ class LLMTransport:
         max_out = registry.max_output_tokens(model_id)
 
         # Auto-restore Gen 4 SSD KV/DeltaNet slot on boot, model switch, or thread switch
-        using_llama_server = False
-        try:
-            import llama_server_manager
-            if port and llama_server_manager.is_llama_server_enabled():
-                using_llama_server = True
+        if using_llama_server and port:
+            try:
+                import llama_server_manager
                 await asyncio.to_thread(
                     llama_server_manager.restore_slot_if_needed,
                     model_id,
                     port,
                     getattr(self, "_active_thread_id", None),
                 )
-        except Exception:
-            pass
+            except Exception:
+                pass
 
         payload_messages = _sanitize_kobold_messages(model_id, messages, thinking)
 
-        payload = {
+        payload: dict[str, object] = {
             "messages": payload_messages, 
             "stream": True, 
             "temperature": 1.0, 
@@ -429,6 +442,7 @@ class LLMTransport:
         if using_llama_server:
             payload["cache_prompt"] = True
             payload["id_slot"] = 0
+            payload["stream_options"] = {"include_usage": True}
         
         from thinking_manager import apply_thinking_config_koboldcpp
         apply_thinking_config_koboldcpp(model_id, payload, thinking)
@@ -476,10 +490,7 @@ class LLMTransport:
                 _channel_tag_re = re.compile(r"<\|?channel>(?:thought)?|</?channel\|?>", re.IGNORECASE)
 
                 async for line in response.aiter_lines():
-                    if first_chunk:
-                        print(f"⏱️ [llm_transport.py] First local chunk received at: {time.perf_counter() - t_kobold_start:.3f}s")
-                        first_chunk = False
-                    if not line or line == "data: [DONE]":
+                    if not line or line.startswith(":") or line == "data: [DONE]":
                         continue
                     if line.startswith("data: "):
                         line = line[6:]
@@ -488,11 +499,36 @@ class LLMTransport:
                     except json.JSONDecodeError:
                         continue
 
+                    # Capture exact llama-server slot token count from timings / usage chunks
+                    timings = data.get("timings")
+                    if isinstance(timings, dict):
+                        t_total = (
+                            int(timings.get("cache_n", 0) or 0)
+                            + int(timings.get("prompt_n", 0) or 0)
+                            + int(timings.get("predicted_n", 0) or 0)
+                        )
+                        if t_total > 0:
+                            self._last_local_n_tokens = t_total
+                    usage = data.get("usage")
+                    if isinstance(usage, dict):
+                        u_total = int(usage.get("total_tokens", 0) or 0)
+                        if u_total <= 0:
+                            u_total = int(usage.get("prompt_tokens", 0) or 0) + int(usage.get("completion_tokens", 0) or 0)
+                        if u_total > 0 and (self._last_local_n_tokens is None or u_total > self._last_local_n_tokens):
+                            self._last_local_n_tokens = u_total
+
                     choices = data.get("choices", [])
                     if not choices:
                         continue
 
                     delta = choices[0].get("delta", {})
+                    if first_chunk and (
+                        delta.get("content")
+                        or delta.get("reasoning_content")
+                        or delta.get("tool_calls")
+                    ):
+                        print(f"⏱️ [llm_transport.py] First local chunk received at: {time.perf_counter() - t_kobold_start:.3f}s")
+                        first_chunk = False
 
                     if "tool_calls" in delta and delta["tool_calls"]:
                         if in_inline_think and inline_buf:
@@ -634,7 +670,7 @@ class LLMTransport:
                     yield {"tool_calls": calls}
         except Exception as e:
             err_detail = f"{type(e).__name__}: {e}" if str(e) else type(e).__name__
-            print(f"⚠️ [llm_transport.py] Kobold stream error on {model_id}: {err_detail}")
+            print(f"⚠️ [llm_transport.py] {backend_label} stream error on {model_id}: {err_detail}")
             if not str(e):
                 raise RuntimeError(err_detail) from e
             raise
@@ -926,5 +962,35 @@ class LLMTransport:
         else:
             if self.groq_client is None:
                 return ""
-            completion = self.groq_client.chat.completions.create(messages=messages, model=model_id, max_tokens=max_tokens)
-            return completion.choices[0].message.content
+            eff_max_tokens = max_tokens
+            groq_kwargs: dict = {
+                "messages": messages,
+                "model": model_id,
+                "max_tokens": eff_max_tokens,
+            }
+            mid_low = (model_id or "").lower()
+            if "gpt-oss" in mid_low:
+                # Reasoning models on Groq spend max_tokens on hidden reasoning unless
+                # reasoning_effort is lowered and token headroom is provided.
+                groq_kwargs["reasoning_effort"] = "low"
+                groq_kwargs["max_tokens"] = max(eff_max_tokens, 1200)
+            elif "qwen" in mid_low:
+                groq_kwargs["reasoning_effort"] = "none"
+            try:
+                completion = self.groq_client.chat.completions.create(**groq_kwargs)
+            except Exception as exc:
+                if "reasoning_effort" in groq_kwargs and "reasoning_effort" in str(exc).lower():
+                    groq_kwargs.pop("reasoning_effort", None)
+                    completion = self.groq_client.chat.completions.create(**groq_kwargs)
+                else:
+                    raise
+            choice = completion.choices[0]
+            content = choice.message.content or ""
+            finish_reason = getattr(choice, "finish_reason", None)
+            if finish_reason == "length" and len(content.strip()) < 80:
+                print(
+                    f"⚠️ [llm_transport.py] Cheap model {model_id} hit length limit with truncated output "
+                    f"({len(content.strip())} chars); discarding."
+                )
+                return ""
+            return content

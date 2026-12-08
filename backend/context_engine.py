@@ -106,6 +106,31 @@ class ContextEngine:
                 f"{turn_requested} requested [{', '.join(tool_names)}]"
             )
 
+    @staticmethod
+    def _estimate_messages_tokens(messages: list[dict], schema_tokens: int, count_tokens_fn) -> int:
+        """Estimate full token footprint of a message list including reasoning, tool calls, images, and framing."""
+        total = schema_tokens or 0
+        for m in messages:
+            total += 12  # Jinja / role / turn framing overhead per message
+            txt = extract_message_text(m)
+            if txt:
+                total += count_tokens_fn(txt)
+            c = m.get("content")
+            if isinstance(c, list):
+                for b in c:
+                    if isinstance(b, dict) and b.get("type") == "image_url":
+                        total += 560
+            rc = m.get("reasoning_content")
+            if isinstance(rc, str) and rc:
+                total += count_tokens_fn(rc)
+            tcs = m.get("tool_calls")
+            if tcs:
+                try:
+                    total += count_tokens_fn(json.dumps(tcs, separators=(",", ":")))
+                except Exception:
+                    total += len(str(tcs)) // 3
+        return total
+
     def _resolve_cheap_model_fn(self):
         """Returns the function for the cheap summariser model using dispatch_manager."""
         from dispatch_manager import dispatch_manager
@@ -321,6 +346,7 @@ class ContextEngine:
             iteration = 0
             MAX_TOOL_ITERATIONS = 26  # 25 tool-calling iterations + 1 synthesis-only pass
             seen_tool_calls = set()
+            consecutive_duplicate_batches = 0
             force_text_only = False
             max_loops = MAX_TOOL_ITERATIONS + 1
             loop_count = 0
@@ -391,6 +417,11 @@ class ContextEngine:
                             call_sig = (eff_name, json.dumps(eff_args, sort_keys=True))
 
                             if call_sig in seen_tool_calls:
+                                dup_msg = (
+                                    f"Duplicate tool call blocked: you already ran '{eff_name}' with these exact arguments. Use a different command or arguments to continue the task, or summarize your results if finished."
+                                    if tool_registry.is_destructive(eff_name)
+                                    else f"Duplicate tool call blocked: you already called '{eff_name}' with these exact arguments in this turn. Synthesize your final answer now using the results already gathered."
+                                )
                                 batch_items.append({
                                     "call_id": call_id,
                                     "raw_name": raw_name,
@@ -399,9 +430,7 @@ class ContextEngine:
                                     "clean_args": eff_args,
                                     "call_sig": call_sig,
                                     "status": "duplicate",
-                                    "response": {
-                                        "error": f"Duplicate tool call blocked: you already called '{eff_name}' with these exact arguments in this turn. Synthesize your final answer now using the results already gathered."
-                                    }
+                                    "response": {"error": dup_msg}
                                 })
                             elif val_error is not None:
                                 all_duplicates = False
@@ -476,6 +505,7 @@ class ContextEngine:
                         })
 
                         if all_duplicates:
+                            consecutive_duplicate_batches += 1
                             for item in batch_items:
                                 current_messages.append({
                                     "role": "tool",
@@ -483,8 +513,13 @@ class ContextEngine:
                                     "name": item["name"],
                                     "content": json.dumps(item["response"])
                                 })
-                            force_text_only = True
+                            has_destructive_dup = any(
+                                tool_registry.is_destructive(item["name"]) for item in batch_items
+                            )
+                            if consecutive_duplicate_batches >= 2 or not has_destructive_dup:
+                                force_text_only = True
                             continue
+                        consecutive_duplicate_batches = 0
 
                         # Execute safe batch sequentially
                         safe_batch = [item for item in batch_items if item["status"] == "safe"]
@@ -494,6 +529,8 @@ class ContextEngine:
 
                         # Execute destructive batch sequentially with safety_gate confirmation
                         destructive_batch = [item for item in batch_items if item["status"] == "destructive"]
+                        executed_destructive_sigs: set[tuple[str, str]] = set()
+                        any_destructive_ran = False
                         for item in destructive_batch:
                             from tools.safety_gate import create_pending_confirmation, wait_for_confirmation_sync
                             conf = create_pending_confirmation(item["resolved_name"], item["clean_args"])
@@ -503,8 +540,24 @@ class ContextEngine:
                                 item["executed"] = False
                                 item["result"] = {"ok": False, "status": decision, "error": f"User {decision} execution of {item['resolved_name']}."}
                             else:
+                                any_destructive_ran = True
                                 item["result"] = tool_registry.execute_validated_tool(item["resolved_name"], item["clean_args"])
-                                executed_ledger[item["call_sig"]] = copy.deepcopy(item["result"])
+                                res_obj = item["result"]
+                                res_failed = isinstance(res_obj, dict) and (
+                                    res_obj.get("ok") is False
+                                    or (res_obj.get("returncode") not in (None, 0))
+                                )
+                                if not res_failed:
+                                    executed_destructive_sigs.add(item["call_sig"])
+                                    executed_ledger[item["call_sig"]] = copy.deepcopy(res_obj)
+                        if any_destructive_ran:
+                            # State may have changed on disk/device: allow re-checking earlier read/shell commands,
+                            # while keeping only this batch's successful destructive signatures to block back-to-back spam.
+                            seen_tool_calls.clear()
+                            seen_tool_calls.update(executed_destructive_sigs)
+                            for stale_sig in list(executed_ledger.keys()):
+                                if stale_sig not in executed_destructive_sigs:
+                                    executed_ledger.pop(stale_sig, None)
 
                         # Process results and append tool responses in original order
                         new_images = []
@@ -570,8 +623,16 @@ class ContextEngine:
                     user_visible_response, internal_note_content = StreamProcessor._extract_scratchpad(self.state, raw_response)
                     user_visible_response = tool_registry.strip_gemma_tool_calls(user_visible_response)
                     thread_name = StreamProcessor._extract_thread_title(raw_response)
-
-                    if thread_name: self.rename_thread(self.current_thread_id, thread_name)
+                    if thread_name:
+                        allow_rename = (
+                            self.state.should_auto_rename_thread(self.current_thread_id)
+                            if hasattr(self.state, "should_auto_rename_thread")
+                            else True
+                        )
+                        if allow_rename:
+                            self.rename_thread(self.current_thread_id, thread_name)
+                        else:
+                            thread_name = None
                     self.save_interaction(original_user_msg, user_visible_response, internal_note_content, attachments=images)
 
                     out_toks = dispatch_manager.count_tokens(str(raw_response), resolved_model)
@@ -708,6 +769,16 @@ class ContextEngine:
         schema_tokens = tool_registry.estimate_schemas_tokens(tools, self.state.memory.count_tokens)
         print(f"⏱️ [context_engine.py] tools fetched at: {time.perf_counter() - t_ctx_start:.3f}s (packs={active_packs}, tools={active_tool_names}, schema_tokens={schema_tokens})")
 
+        # Pre-hydrate disk rcache before PromptBuilder so warm-rcache deduplication &
+        # deferred summary watermarks work seamlessly after thread switches or restarts.
+        if (
+            registry.provider_for(resolved_model) in ("llama_server", "koboldcpp")
+            and hasattr(self.state, "hydrate_recurrent_prefix_cache_from_disk")
+        ):
+            self.state.hydrate_recurrent_prefix_cache_from_disk(
+                self.state.current_thread_id, resolved_model
+            )
+
         # --- Build prompt ---
         messages, original_user_msg = await asyncio.to_thread(
             PromptBuilder.prepare_context, self.state, user_message, resolved_model,
@@ -719,19 +790,21 @@ class ContextEngine:
         )
         print(f"⏱️ [context_engine.py] prepare_context finished at: {time.perf_counter() - t_ctx_start:.3f}s")
 
-        # --- Emit token usage ---
-        prompt_tokens_est = sum(
-            self.state.memory.count_tokens(extract_message_text(m))
-            for m in messages
-        ) + schema_tokens + attachment_tokens
+        # --- Emit initial prompt token estimate (refined below once rcache payload is finalized) ---
+        prompt_tokens_est = self._estimate_messages_tokens(
+            messages, schema_tokens, self.state.memory.count_tokens
+        ) + attachment_tokens
+        initial_max_ctx = registry.max_context_tokens(resolved_model)
         yield {
             "type": "token_usage",
             "model_id": resolved_model,
+            "active_tokens": prompt_tokens_est,
+            "max_context_tokens": initial_max_ctx,
             "prompt_tokens": prompt_tokens_est,
             "schema_tokens": schema_tokens,
             "attachment_tokens": attachment_tokens,
             "rag_budget": budget.rag_budget,
-            "total_tokens": total_tokens + schema_tokens,
+            "total_tokens": prompt_tokens_est,
         }
 
         start_time = time.time()
@@ -811,6 +884,7 @@ class ContextEngine:
             is_recurrent_kobold = bool(is_kobold and model_cfg.get("recurrent_prefix_cache", True))
             current_messages = copy.deepcopy(messages)
             current_tools_sig = tuple(active_tool_names)
+            active_payload_toks: int | None = None
             if (
                 is_recurrent_kobold
                 and len(current_messages) >= 2
@@ -819,16 +893,21 @@ class ContextEngine:
             ):
                 rcache = self.state.get_recurrent_prefix_cache(self.state.current_thread_id)
                 if not rcache or rcache.get("model_id") != resolved_model:
-                    try:
-                        import llama_server_manager
-                        if llama_server_manager.is_llama_server_enabled():
-                            disk_rcache = llama_server_manager.load_slot_rcache_sidecar(
-                                self.state.current_thread_id, resolved_model
-                            )
-                            if disk_rcache:
-                                rcache = disk_rcache
-                    except Exception:
-                        pass
+                    if hasattr(self.state, "hydrate_recurrent_prefix_cache_from_disk"):
+                        rcache = self.state.hydrate_recurrent_prefix_cache_from_disk(
+                            self.state.current_thread_id, resolved_model
+                        )
+                    else:
+                        try:
+                            import llama_server_manager
+                            if llama_server_manager.is_llama_server_enabled():
+                                disk_rcache = llama_server_manager.load_slot_rcache_sidecar(
+                                    self.state.current_thread_id, resolved_model
+                                )
+                                if disk_rcache:
+                                    rcache = disk_rcache
+                        except Exception:
+                            pass
                 if (
                     rcache
                     and rcache.get("model_id") == resolved_model
@@ -879,16 +958,50 @@ class ContextEngine:
 
                     if not skip_stale_legacy:
                         combined_prefix = copy.deepcopy(cached_msgs) + delta_msgs
-                        cached_toks = sum(
-                            self.state.memory.count_tokens(extract_message_text(m))
-                            for m in combined_prefix
+                        candidate_messages = [current_messages[0]] + combined_prefix + [current_messages[-1]]
+                        est_full_toks = self._estimate_messages_tokens(
+                            candidate_messages, schema_tokens, self.state.memory.count_tokens
                         )
-                        if cached_toks + schema_tokens < 24000:
-                            current_messages = [current_messages[0]] + combined_prefix + [current_messages[-1]]
+                        server_base_toks = int(rcache.get("last_n_tokens") or 0)
+                        if server_base_toks > 0:
+                            delta_turn_toks = self._estimate_messages_tokens(
+                                delta_msgs + [current_messages[-1]], 0, self.state.memory.count_tokens
+                            )
+                            prospective_toks = max(est_full_toks, server_base_toks + delta_turn_toks)
+                        else:
+                            prospective_toks = est_full_toks
+
+                        max_ctx = registry.max_context_tokens(resolved_model)
+                        rollover_limit = min(int(max_ctx * 0.72), max(8192, max_ctx - 8192))
+                        if prospective_toks < rollover_limit:
+                            current_messages = candidate_messages
+                            active_payload_toks = prospective_toks
+                        else:
+                            print(
+                                f"🔄 [rcache] Rolling over context for {resolved_model} "
+                                f"(projected={prospective_toks} >= limit={rollover_limit}, max_ctx={max_ctx})"
+                            )
+                            if hasattr(self.state, "clear_recurrent_prefix_cache"):
+                                self.state.clear_recurrent_prefix_cache(self.state.current_thread_id)
             setattr(self.transport, "_active_thread_id", self.state.current_thread_id)
+            max_ctx_for_loop = registry.max_context_tokens(resolved_model)
+            loop_ctx_soft_limit = max(4096, max_ctx_for_loop - 4096)
+            final_payload_toks = active_payload_toks if (active_payload_toks is not None and active_payload_toks > 0) else self._estimate_messages_tokens(
+                current_messages, schema_tokens, self.state.memory.count_tokens
+            )
+            yield {
+                "type": "token_usage",
+                "model_id": resolved_model,
+                "active_tokens": final_payload_toks,
+                "max_context_tokens": max_ctx_for_loop,
+                "prompt_tokens": final_payload_toks,
+                "total_tokens": final_payload_toks,
+                "source": "payload",
+            }
             iteration = 0
             MAX_TOOL_ITERATIONS = 26  # 25 tool-calling iterations + 1 synthesis-only pass
             seen_tool_calls = set()
+            consecutive_duplicate_batches = 0
             web_sources: list[dict] = []
             seen_source_urls: set[str] = set()
             force_text_only = False
@@ -987,6 +1100,13 @@ class ContextEngine:
                                                     last_db_msg_id = int(row[0])
                                         except Exception:
                                             pass
+                                        last_n_tokens = getattr(self.transport, "_last_local_n_tokens", None)
+                                        if not isinstance(last_n_tokens, int) or last_n_tokens <= 0:
+                                            last_n_tokens = self._estimate_messages_tokens(
+                                                [current_messages[0]] + cached_turn_msgs,
+                                                schema_tokens,
+                                                self.state.memory.count_tokens,
+                                            )
                                         self.state.set_recurrent_prefix_cache(
                                             self.state.current_thread_id,
                                             resolved_model,
@@ -995,6 +1115,7 @@ class ContextEngine:
                                             thinking,
                                             tools_sig=current_tools_sig,
                                             last_db_msg_id=last_db_msg_id,
+                                            last_n_tokens=last_n_tokens,
                                         )
                                         try:
                                             import llama_server_manager
@@ -1011,18 +1132,32 @@ class ContextEngine:
                                                         "thinking": thinking,
                                                         "tools_sig": list(current_tools_sig),
                                                         "last_db_msg_id": last_db_msg_id,
+                                                        "last_n_tokens": last_n_tokens,
                                                     },
                                                 )
                                         except Exception:
                                             pass
                                 elif hasattr(self.state, "clear_recurrent_prefix_cache"):
                                     self.state.clear_recurrent_prefix_cache(self.state.current_thread_id)
-                                # Inject routing info into done event
+                                # Inject routing info and authoritative active context window into done event
+                                raw_out_toks = chunk.get("output_tokens", 0)
+                                out_toks_int = raw_out_toks if isinstance(raw_out_toks, int) else 0
+                                server_final_n = getattr(self.transport, "_last_local_n_tokens", None) if is_kobold else None
+                                if isinstance(server_final_n, int) and server_final_n > 0:
+                                    final_active_ctx = server_final_n
+                                else:
+                                    final_active_ctx = self._estimate_messages_tokens(
+                                        current_messages,
+                                        schema_tokens if active_tools else 0,
+                                        self.state.memory.count_tokens,
+                                    ) + out_toks_int
                                 chunk["model_id"] = resolved_model  # type: ignore
                                 chunk["display_name"] = display_name  # type: ignore
                                 chunk["prompt_type"] = routing_result.prompt_type  # type: ignore
-                                chunk["prompt_tokens"] = prompt_tokens_est  # type: ignore
-                                chunk["total_tokens"] = prompt_tokens_est + chunk.get("output_tokens", 0)  # type: ignore
+                                chunk["active_tokens"] = final_active_ctx  # type: ignore
+                                chunk["max_context_tokens"] = max_ctx_for_loop  # type: ignore
+                                chunk["prompt_tokens"] = max(0, final_active_ctx - out_toks_int)  # type: ignore
+                                chunk["total_tokens"] = final_active_ctx  # type: ignore
                                 if web_sources:
                                     chunk["sources"] = list(web_sources)  # type: ignore
                                 yield chunk
@@ -1098,6 +1233,11 @@ class ContextEngine:
                     call_sig = (eff_name, json.dumps(eff_args, sort_keys=True))
 
                     if call_sig in seen_tool_calls:
+                        dup_msg = (
+                            f"Duplicate tool call blocked: you already ran '{eff_name}' with these exact arguments. Use a different command or arguments to continue the task, or summarize your results if finished."
+                            if tool_registry.is_destructive(eff_name)
+                            else f"Duplicate tool call blocked: you already called '{eff_name}' with these exact arguments in this turn. Synthesize your final answer now using the results already gathered."
+                        )
                         batch_items.append({
                             "call_id": call_id,
                             "raw_name": raw_name,
@@ -1107,9 +1247,7 @@ class ContextEngine:
                             "clean_args": eff_args,
                             "call_sig": call_sig,
                             "status": "duplicate",
-                            "response": {
-                                "error": f"Duplicate tool call blocked: you already called '{eff_name}' with these exact arguments in this turn. Synthesize your final answer now using the results already gathered."
-                            }
+                            "response": {"error": dup_msg}
                         })
                     elif val_error is not None:
                         all_duplicates = False
@@ -1219,6 +1357,7 @@ class ContextEngine:
                 current_messages.append(assistant_msg)
 
                 if all_duplicates:
+                    consecutive_duplicate_batches += 1
                     for item in batch_items:
                         current_messages.append({
                             "role": "tool",
@@ -1226,8 +1365,13 @@ class ContextEngine:
                             "name": item["name"],
                             "content": json.dumps(item["response"])
                         })
-                    force_text_only = True
+                    has_destructive_dup = any(
+                        tool_registry.is_destructive(item["name"]) for item in batch_items
+                    )
+                    if consecutive_duplicate_batches >= 2 or not has_destructive_dup:
+                        force_text_only = True
                     continue
+                consecutive_duplicate_batches = 0
 
                 # Safe batch execution: concurrently via bounded _TOOL_EXECUTOR (cancellable)
                 from tools.tool_cancel import is_cancelled as tool_is_cancelled, request_cancel as tool_request_cancel
@@ -1258,6 +1402,8 @@ class ContextEngine:
 
                 # Destructive batch execution: sequentially with safety_gate confirmation (cancellable)
                 destructive_batch = [item for item in batch_items if item["status"] == "destructive"]
+                executed_destructive_sigs: set[tuple[str, str]] = set()
+                any_destructive_ran = False
                 for item in destructive_batch:
                     if tool_is_cancelled():
                         return
@@ -1283,6 +1429,7 @@ class ContextEngine:
                         yield {"type": "tool_call", "name": item["name"], "status": "denied"}
                         item["result"] = {"ok": False, "status": decision, "error": f"User {decision} execution of {item['resolved_name']}."}
                     else:
+                        any_destructive_ran = True
                         yield {"type": "tool_call", "name": item["name"], "status": "executing"}
                         try:
                             item["result"] = await loop.run_in_executor(
@@ -1296,18 +1443,43 @@ class ContextEngine:
                             raise
                         if tool_is_cancelled():
                             return
-                        executed_ledger[item["call_sig"]] = copy.deepcopy(item["result"])
+                        res_obj = item["result"]
+                        res_failed = isinstance(res_obj, dict) and (
+                            res_obj.get("ok") is False
+                            or (res_obj.get("returncode") not in (None, 0))
+                        )
+                        if not res_failed:
+                            executed_destructive_sigs.add(item["call_sig"])
+                            executed_ledger[item["call_sig"]] = copy.deepcopy(res_obj)
                         yield {"type": "tool_call", "name": item["name"], "status": "completed"}
+                if any_destructive_ran:
+                    # State may have changed on disk/device: allow re-checking earlier read/shell commands,
+                    # while keeping only this batch's successful destructive signatures to block back-to-back spam.
+                    seen_tool_calls.clear()
+                    seen_tool_calls.update(executed_destructive_sigs)
+                    for stale_sig in list(executed_ledger.keys()):
+                        if stale_sig not in executed_destructive_sigs:
+                            executed_ledger.pop(stale_sig, None)
 
                 # Process results and append tool responses in original order
                 new_images = []
+                batch_added_toks = 0
+                server_n_toks_pre = getattr(self.transport, "_last_local_n_tokens", 0) or 0
+                est_ctx_pre = self._estimate_messages_tokens(
+                    current_messages, schema_tokens, self.state.memory.count_tokens
+                )
+                running_ctx_toks = max(est_ctx_pre, server_n_toks_pre)
+
                 for item in batch_items:
                     if item["status"] in ("duplicate", "validation_error"):
+                        err_json = json.dumps(item["response"])
+                        batch_added_toks += self.state.memory.count_tokens(err_json) + 12
+                        running_ctx_toks += self.state.memory.count_tokens(err_json) + 12
                         current_messages.append({
                             "role": "tool",
                             "tool_call_id": item["call_id"],
                             "name": item["name"],
-                            "content": json.dumps(item["response"])
+                            "content": err_json
                         })
                     else:
                         if item.get("executed", True):
@@ -1353,17 +1525,29 @@ class ContextEngine:
                             if added_source:
                                 yield {"type": "sources", "sources": list(web_sources)}
 
+                        # Cap tool output dynamically if remaining context headroom is tight
+                        headroom = max_ctx_for_loop - 3584 - running_ctx_toks
+                        dynamic_cap: int | None = max(350, headroom) if headroom < 3500 else None
                         projected = tool_registry.project_tool_output(
-                            resolved_name, result, count_tokens_fn=self.state.memory.count_tokens
+                            resolved_name,
+                            result,
+                            count_tokens_fn=self.state.memory.count_tokens,
+                            max_tokens_cap=dynamic_cap,
                         )
+                        proj_json = json.dumps(projected)
+                        proj_toks = self.state.memory.count_tokens(proj_json) + 12
+                        batch_added_toks += proj_toks
+                        running_ctx_toks += proj_toks
                         current_messages.append({
                             "role": "tool",
                             "tool_call_id": item["call_id"],
                             "name": item["name"],
-                            "content": json.dumps(projected)
+                            "content": proj_json
                         })
 
                 for img_path, img_b64 in new_images:
+                    running_ctx_toks += 580
+                    batch_added_toks += 580
                     current_messages.append({
                         "role": "user",
                         "content": [
@@ -1371,6 +1555,31 @@ class ContextEngine:
                             {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{img_b64}"}}
                         ]
                     })
+
+                # Live mid-turn context window update (includes tool calls + tool results + images)
+                yield {
+                    "type": "token_usage",
+                    "model_id": resolved_model,
+                    "active_tokens": running_ctx_toks,
+                    "max_context_tokens": max_ctx_for_loop,
+                    "prompt_tokens": running_ctx_toks,
+                    "total_tokens": running_ctx_toks,
+                    "source": "tool_loop",
+                }
+
+                # Mid-loop context ceiling guard: force concise text-only synthesis before hitting max_ctx
+                if not force_text_only and running_ctx_toks >= loop_ctx_soft_limit:
+                    print(
+                        f"⚠️ [context_engine] Mid-loop context guard triggered "
+                        f"({running_ctx_toks}/{max_ctx_for_loop} tok) — forcing final synthesis."
+                    )
+                    force_text_only = True
+                    if not added_limit_nudge:
+                        added_limit_nudge = True
+                        current_messages.append({
+                            "role": "user",
+                            "content": "[System: Context window is nearly full. Do not call any more tools. Synthesize your final answer concisely in plain text now.]"
+                        })
 
                 continue
             

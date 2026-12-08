@@ -519,6 +519,18 @@ class DBManager:
         except Exception as e:
             print(f"⚠️ Failed to freeze thread state: {e}")
 
+    def get_thread_name(self, thread_id):
+        """Fetch the current title of an existing thread."""
+        try:
+            with self._db_lock:
+                cursor = self.conn.cursor()
+                cursor.execute("SELECT name FROM threads WHERE id = ?", (thread_id,))
+                row = cursor.fetchone()
+                cursor.close()
+                return str(row[0]) if row and row[0] is not None else None
+        except Exception:
+            return None
+
     def rename_thread(self, thread_id, new_name):
         """Rename an existing thread."""
         try:

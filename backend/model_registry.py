@@ -188,10 +188,18 @@ class ModelRegistry:
         return None, [model_id]
 
     def resolve_models_dir(self) -> Path:
-        """Resolve the local GGUF models directory (honors OSIA_MODELS_DIR; prefers llm_models/)."""
+        """Resolve the local GGUF models directory (OSIA_MODELS_DIR > settings.json > llm_models/)."""
         env_dir = os.environ.get("OSIA_MODELS_DIR", "").strip()
         if env_dir:
             return Path(env_dir).expanduser().resolve()
+
+        try:
+            from app_settings import app_settings
+            cfg_dir = str(app_settings.get("models_dir", "") or "").strip()
+            if cfg_dir:
+                return Path(cfg_dir).expanduser().resolve()
+        except Exception:
+            pass
 
         project_root = self._path.resolve().parent.parent
         for cand in (
@@ -245,6 +253,7 @@ class ModelRegistry:
             "provider": "auto",
             "supports_thinking": True,
             "multimodal": True,
+            "max_context_tokens": 32768,
             "is_default": True,
         }]
 
@@ -277,6 +286,7 @@ class ModelRegistry:
                 "provider": cfg.get("provider", "groq"),
                 "supports_thinking": cfg.get("supports_thinking", False),
                 "multimodal": cfg.get("multimodal", False),
+                "max_context_tokens": int(cfg.get("max_context_tokens", 32768)),
                 "is_default": False,
             })
 
@@ -292,6 +302,7 @@ class ModelRegistry:
                 "provider": cfg.get("provider", "groq"),
                 "supports_thinking": cfg.get("supports_thinking", False),
                 "multimodal": cfg.get("multimodal", False),
+                "max_context_tokens": int(cfg.get("max_context_tokens", 32768)),
                 "is_default": False,
             })
 

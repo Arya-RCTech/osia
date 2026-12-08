@@ -9,14 +9,69 @@ from typing import Any, Dict, List
 from pydantic import BaseModel, Field
 
 try:
-    from tools.fs_common import NOISY_DIRS
+    from tools.fs_common import NOISY_DIRS, get_global_search_roots
 except ImportError:
-    from fs_common import NOISY_DIRS  # type: ignore[import-not-found]
+    from fs_common import NOISY_DIRS, get_global_search_roots  # type: ignore[import-not-found]
 
-try:
-    from tools.search_ops import find_files
-except ImportError:
-    from search_ops import find_files  # type: ignore[import-not-found]
+
+def _find_exact_folder_in_user_roots(folder_name: str, max_depth: int = 2) -> Path | None:
+    """Strictly match a bare folder name (case-insensitive) inside user/media roots.
+
+    Never searches hidden directories (e.g. .vscode, .local, .config) or NOISY_DIRS,
+    and never does loose token/substring matching that could return IDE extensions.
+    """
+    target_cf = folder_name.strip().casefold()
+    if not target_cf:
+        return None
+
+    home = Path.home()
+    roots: List[Path] = [
+        home,
+        home / "Desktop",
+        home / "Documents",
+        home / "Downloads",
+        home / "Music",
+        home / "Pictures",
+        home / "Videos",
+    ]
+    for extra in get_global_search_roots():
+        p = Path(extra)
+        if p not in roots:
+            roots.append(p)
+
+    seen: set[str] = set()
+    for base in roots:
+        if not base.exists() or not base.is_dir():
+            continue
+        base_str = str(base.resolve())
+        if base_str in seen:
+            continue
+        seen.add(base_str)
+
+        # Depth 1 & Depth 2 BFS (pruning hidden dirs & NOISY_DIRS)
+        frontier: List[tuple[Path, int]] = [(base, 0)]
+        while frontier:
+            curr, depth = frontier.pop(0)
+            if depth >= max_depth:
+                continue
+            try:
+                with os.scandir(curr) as it:
+                    for entry in it:
+                        try:
+                            if not entry.is_dir(follow_symlinks=False):
+                                continue
+                        except OSError:
+                            continue
+                        name = entry.name
+                        if name.startswith(".") or name in NOISY_DIRS:
+                            continue
+                        if name.casefold() == target_cf:
+                            return Path(entry.path).resolve()
+                        if depth + 1 < max_depth:
+                            frontier.append((Path(entry.path), depth + 1))
+            except OSError:
+                continue
+    return None
 
 
 # ── Pydantic Schemas ────────────────────────────────────────────────────────
@@ -35,39 +90,64 @@ class CreateDirectorySchema(BaseModel):
 def list_directory(path: str = "~", recursive: bool = False) -> Dict[str, Any]:
     """Lists files and directories in a given path."""
     try:
-        raw_resolved = Path(os.path.expandvars(os.path.expanduser(path))).resolve()
+        raw_input = (path or "~").strip()
+        expanded_input = os.path.expandvars(os.path.expanduser(raw_input))
+        raw_resolved = Path(expanded_input).resolve()
         resolved_path = raw_resolved
         resolved_from = None
 
         if not resolved_path.exists() or not resolved_path.is_dir():
-            # If path does not exist directly, try resolving against common user directories
-            candidate_roots = [
-                Path.home(),
-                Path.home() / "Desktop",
-                Path.home() / "Documents",
-                Path.home() / "Downloads"
-            ]
+            is_abs = os.path.isabs(expanded_input)
+            has_sep = ("/" in raw_input) or ("\\" in raw_input)
             found = False
-            for c_root in candidate_roots:
-                target = c_root / path
-                if target.exists() and target.is_dir():
-                    resolved_path = target.resolve()
-                    resolved_from = path
-                    found = True
-                    break
 
-            if not found:
-                # Try finding matching directory via quick find_files search
-                search_res = find_files(pattern=path, root=str(Path.home()), max_results=5)
-                matching_dirs = [m for m in search_res.get("matches", []) if os.path.isdir(m)]
-                if matching_dirs:
-                    resolved_path = Path(matching_dirs[0]).resolve()
-                    resolved_from = path
-                    found = True
+            if not is_abs:
+                # Try resolving relative paths against standard user directories first
+                home = Path.home()
+                candidate_roots = [
+                    home,
+                    home / "Desktop",
+                    home / "Documents",
+                    home / "Downloads",
+                    home / "Music",
+                    home / "Pictures",
+                    home / "Videos",
+                ]
+                for c_root in candidate_roots:
+                    target = c_root / raw_input
+                    if target.exists() and target.is_dir():
+                        resolved_path = target.resolve()
+                        resolved_from = path
+                        found = True
+                        break
+
+                # For a bare folder name (no slashes), allow exact case-insensitive match
+                # inside user workspace/media roots only (never hidden IDE/extension dirs).
+                if not found and not has_sep:
+                    strict_match = _find_exact_folder_in_user_roots(raw_input, max_depth=2)
+                    if strict_match is not None:
+                        resolved_path = strict_match
+                        resolved_from = path
+                        found = True
 
             if not found:
                 if not raw_resolved.exists():
-                    return {"error": f"Path '{path}' does not exist."}
+                    err_payload: Dict[str, Any] = {"error": f"Path '{path}' does not exist."}
+                    parent = raw_resolved.parent
+                    if parent != raw_resolved and parent.exists() and parent.is_dir():
+                        try:
+                            siblings = sorted(
+                                e.name for e in os.scandir(parent)
+                                if e.is_dir(follow_symlinks=False)
+                                and not e.name.startswith(".")
+                                and e.name not in NOISY_DIRS
+                            )[:20]
+                            if siblings:
+                                err_payload["parent_path"] = str(parent)
+                                err_payload["available_dirs"] = siblings
+                        except OSError:
+                            pass
+                    return err_payload
                 if not raw_resolved.is_dir():
                     return {"error": f"Path '{path}' is not a directory."}
 

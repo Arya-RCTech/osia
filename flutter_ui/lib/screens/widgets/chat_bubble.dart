@@ -600,8 +600,6 @@ class _ChatBubbleState extends State<ChatBubble>
                   ),
                 if (toolCalls.isNotEmpty)
                   ToolChain(calls: toolCalls),
-                if (confirmations.isNotEmpty)
-                  _buildConfirmationCards(context, provider, msg, confirmations),
                 if (hasThinking)
               Theme(
                 data: Theme.of(context).copyWith(dividerColor: Colors.transparent),
@@ -630,13 +628,20 @@ class _ChatBubbleState extends State<ChatBubble>
                   ],
                 ),
               ),
-            if (msg.content.isNotEmpty || msg.isStreaming)
-              ...topSegments.map((seg) {
-                if (seg is _CodeSegment) {
-                  return _buildCodeBlock(context, seg);
-                }
-                return _buildTextWithMath(context, (seg as _TextSegment).text);
-              }),
+            if (confirmations.isEmpty) ...[
+              if (msg.content.isNotEmpty || msg.isStreaming)
+                ...topSegments.map((seg) {
+                  if (seg is _CodeSegment) {
+                    return _buildCodeBlock(context, seg);
+                  }
+                  return _buildTextWithMath(context, (seg as _TextSegment).text);
+                }),
+            ] else ..._buildChronologicalContentWithConfirmations(
+              context,
+              provider,
+              msg,
+              confirmations,
+            ),
             if (!msg.isUser &&
                 msg.metadata != null &&
                 msg.metadata!['sources'] is List &&
@@ -779,6 +784,56 @@ class _ChatBubbleState extends State<ChatBubble>
         SnackBar(content: Text('Could not open browser: $e')),
       );
     }
+  }
+
+  /// Interleave streamed text slices and confirmation cards in exact chronological
+  /// order using each confirmation's `content_offset`, so cards stay anchored where
+  /// the tool was requested and post-approval tokens stream underneath them.
+  List<Widget> _buildChronologicalContentWithConfirmations(
+    BuildContext context,
+    ChatProvider provider,
+    ChatMessage msg,
+    List<Map> confirmations,
+  ) {
+    final widgets = <Widget>[];
+    final fullText = msg.content;
+    int cursor = 0;
+
+    void addTextSlice(String slice) {
+      final trimmed = slice.trim();
+      if (trimmed.isEmpty) return;
+      final segs = _parseTopSegments(_preprocessBareLatex(trimmed));
+      for (final seg in segs) {
+        if (seg is _CodeSegment) {
+          widgets.add(_buildCodeBlock(context, seg));
+        } else {
+          widgets.add(_buildTextWithMath(context, (seg as _TextSegment).text));
+        }
+      }
+    }
+
+    for (final conf in confirmations) {
+      final rawOffset = (conf['content_offset'] as num?)?.toInt();
+      final offset = rawOffset != null
+          ? rawOffset.clamp(cursor, fullText.length)
+          : cursor;
+      if (offset > cursor) {
+        addTextSlice(fullText.substring(cursor, offset));
+        cursor = offset;
+      }
+      widgets.add(
+        Padding(
+          padding: EdgeInsets.only(top: widgets.isNotEmpty ? 8 : 0),
+          child: _buildConfirmationCards(context, provider, msg, [conf]),
+        ),
+      );
+    }
+
+    if (cursor < fullText.length) {
+      addTextSlice(fullText.substring(cursor));
+    }
+
+    return widgets;
   }
 
   Widget _buildConfirmationCards(
@@ -952,7 +1007,9 @@ class _ChatBubbleState extends State<ChatBubble>
           padding: const EdgeInsets.only(bottom: 4),
           child: MarkdownBody(
             data: data,
-            selectable: true,
+            // Avoid mounting hundreds of SelectableText/RenderEditable widgets per
+            // frame on large streaming Markdown tables; re-enabled once done.
+            selectable: !widget.message.isStreaming,
             extensionSet: _markdownExtensionSet,
             builders: {'latex': _LatexElementBuilder()},
             styleSheet: _markdownStyleSheet(),

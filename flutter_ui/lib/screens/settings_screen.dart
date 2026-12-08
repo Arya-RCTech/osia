@@ -260,7 +260,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
           slotCache: _slotCache,
           modelsDir: (_settings['models_dir'] as String?) ?? '',
           ocrDevice: (_settings['ocr_device'] as String?) ?? 'gpu',
-          slotCacheMaxGb: (_settings['slot_cache_max_gb'] as num?)?.toDouble() ?? 2.0,
+          slotCacheMaxGb: (_settings['slot_cache_max_gb'] as num?)?.toDouble() ?? 5.0,
           onSaveModelsDir: (dir) => _patchSetting('models_dir', dir),
           onChangeOcrDevice: (dev) => _patchSetting('ocr_device', dev),
           onChangeSlotCacheMaxGb: (gb) => _patchSetting('slot_cache_max_gb', gb),
@@ -854,7 +854,7 @@ class _LocalModelsSubPageState extends State<_LocalModelsSubPage> {
   }
 
   double _nearestLimitGb(double v) {
-    const opts = [1.0, 2.0, 3.0, 4.0, 6.0];
+    const opts = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 8.0];
     return opts.reduce((a, b) => (a - v).abs() <= (b - v).abs() ? a : b);
   }
 
@@ -972,7 +972,9 @@ class _LocalModelsSubPageState extends State<_LocalModelsSubPage> {
                 2.0: '2 GB',
                 3.0: '3 GB',
                 4.0: '4 GB',
+                5.0: '5 GB',
                 6.0: '6 GB',
+                8.0: '8 GB',
               },
               onChanged: widget.onChangeSlotCacheMaxGb,
             ),

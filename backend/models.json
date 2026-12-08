@@ -153,9 +153,9 @@
             "provider": "llama_server",
             "display_name": "Ternary-Bonsai-2.5",
             "multimodal": true,
-            "max_context_tokens": 32768,
+            "max_context_tokens": 65536,
             "rag_budget_tokens": 800,
-            "max_output_tokens": 8192,
+            "max_output_tokens": 16384,
             "attachment_max_tokens": 6000,
             "rpm_limit": 9999,
             "tpm_limit": 1000000,
@@ -166,6 +166,7 @@
             "port": 5004,
             "gguf_filename": "Ternary-Bonsai-2.5-27B-Q2_0-mtp.gguf",
             "mmproj_filename": "Ternary-Bonsai-2.5-27B-mmproj-Q8_0.gguf",
+            "mmproj_offload": false,
             "gpulayers": 99,
             "jinja": true,
             "jinja_tools": true,
@@ -175,7 +176,7 @@
             "quantkv": "q8_0",
             "windows_flashattention": true,
             "batchsize": 512,
-            "ubatchsize": 256,
+            "ubatchsize": 128,
             "extra_flags": [
                 "--noshift"
             ],

@@ -63,14 +63,21 @@ class _ChatScreenState extends State<ChatScreen> {
     super.dispose();
   }
 
-  void _scrollToBottom() {
+  void _scrollToBottom({bool instant = false}) {
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (_scrollController.hasClients) {
-        _scrollController.animateTo(
-          _scrollController.position.maxScrollExtent,
-          duration: const Duration(milliseconds: 300),
-          curve: Curves.easeOut,
-        );
+        final target = _scrollController.position.maxScrollExtent;
+        if (instant) {
+          if ((target - _scrollController.position.pixels).abs() > 1.0) {
+            _scrollController.jumpTo(target);
+          }
+        } else {
+          _scrollController.animateTo(
+            target,
+            duration: const Duration(milliseconds: 300),
+            curve: Curves.easeOut,
+          );
+        }
       }
     });
   }
@@ -92,7 +99,7 @@ class _ChatScreenState extends State<ChatScreen> {
         (threadChanged || msgCountChanged || (provider.isGenerating && nearBottom))) {
       _lastScrolledThreadId = provider.activeThreadId;
       _lastScrolledMsgCount = provider.messages.length;
-      _scrollToBottom();
+      _scrollToBottom(instant: provider.isGenerating && !threadChanged && !msgCountChanged);
     } else if (provider.messages.isEmpty) {
       _lastScrolledThreadId = provider.activeThreadId;
       _lastScrolledMsgCount = 0;
@@ -337,15 +344,17 @@ class _ChatScreenState extends State<ChatScreen> {
 
                 return Padding(
                   padding: const EdgeInsets.only(bottom: 12),
-                  child: ChatBubble(
-                    key: ValueKey('${provider.refreshKey}_$index'),
-                    message: msg,
-                    maxBubbleWidth: maxBubbleWidth,
-                    showRetry: msg.isUser && index == lastUserIndex,
-                    onRetry: () {
-                      provider.retryLastMessage();
-                      _scrollToBottom();
-                    },
+                  child: RepaintBoundary(
+                    child: ChatBubble(
+                      key: ValueKey('${provider.refreshKey}_$index'),
+                      message: msg,
+                      maxBubbleWidth: maxBubbleWidth,
+                      showRetry: msg.isUser && index == lastUserIndex,
+                      onRetry: () {
+                        provider.retryLastMessage();
+                        _scrollToBottom();
+                      },
+                    ),
                   ),
                 );
               },

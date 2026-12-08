@@ -26,7 +26,7 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "auto_reload_chat_after_ocr": True,
     "low_ram_mode": "auto",  # "auto" | "on" | "off"
     "reranker_idle_unload_s": 120 if sys.platform == "win32" else 600,
-    "slot_cache_max_gb": 2.0,
+    "slot_cache_max_gb": 5.0,
     "privacy_mode_default": True,
     "default_thinking_enabled": False,
     "ui_zoom_scale": 1.0,

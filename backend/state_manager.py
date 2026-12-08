@@ -79,7 +79,27 @@ class StateManager:
     def create_thread(self, name): return self.db.create_thread(name)
     def load_history(self, limit=50, thread_id=None): return self.db.load_history(limit=limit, thread_id=thread_id)
     def load_persona(self, persona_name): return self.db.load_persona(persona_name)
+    _DEFAULT_THREAD_NAMES = frozenset({
+        "",
+        "new chat",
+        "new conversation",
+        "default thread",
+        "general chat",
+        "untitled",
+    })
+
     def rename_thread(self, thread_id, new_name): return self.db.rename_thread(thread_id, new_name)
+
+    def should_auto_rename_thread(self, thread_id: Optional[int]) -> bool:
+        """Return True only if the thread still has a default/unnamed placeholder title."""
+        if thread_id is None:
+            return False
+        if not hasattr(self.db, "get_thread_name"):
+            return True
+        current_name = self.db.get_thread_name(thread_id)
+        if current_name is None:
+            return True
+        return current_name.strip().lower() in self._DEFAULT_THREAD_NAMES
     def delete_thread(self, thread_id):
         deleted = self.db.delete_thread(thread_id)
         if deleted:
@@ -170,6 +190,7 @@ class StateManager:
         thinking: bool,
         tools_sig: tuple[str, ...] = (),
         last_db_msg_id: Optional[int] = None,
+        last_n_tokens: Optional[int] = None,
     ) -> None:
         if not hasattr(self, "_recurrent_prefix_cache") or self._recurrent_prefix_cache is None:
             self._recurrent_prefix_cache = {}
@@ -180,7 +201,38 @@ class StateManager:
             "thinking": thinking,
             "tools_sig": tools_sig,
             "last_db_msg_id": last_db_msg_id,
+            "last_n_tokens": last_n_tokens,
         }
+
+    def hydrate_recurrent_prefix_cache_from_disk(
+        self,
+        thread_id: int,
+        model_id: Optional[str] = None,
+    ) -> Optional[dict]:
+        """Re-hydrate in-memory rcache from a persisted .rcache.json sidecar if missing/mismatched."""
+        existing = self.get_recurrent_prefix_cache(thread_id)
+        if existing and (model_id is None or existing.get("model_id") == model_id):
+            return existing
+        try:
+            import llama_server_manager
+            if not llama_server_manager.is_llama_server_enabled():
+                return existing
+            target_model = model_id
+            if not target_model:
+                active = llama_server_manager.get_active_gpu_model_and_port()
+                if active is not None:
+                    target_model = active[0]
+            if not target_model:
+                return existing
+            disk_rcache = llama_server_manager.load_slot_rcache_sidecar(thread_id, target_model)
+            if disk_rcache:
+                if not hasattr(self, "_recurrent_prefix_cache") or self._recurrent_prefix_cache is None:
+                    self._recurrent_prefix_cache = {}
+                self._recurrent_prefix_cache[thread_id] = disk_rcache
+                return disk_rcache
+        except Exception:
+            pass
+        return existing
 
     def clear_recurrent_prefix_cache(self, thread_id: Optional[int] = None) -> None:
         cache_map = getattr(self, "_recurrent_prefix_cache", None)
@@ -253,3 +305,4 @@ class StateManager:
             self._summary_generation = getattr(self, "_summary_generation", 0) + 1
             self._summary_busy = False
             self.db.current_thread_id = new_thread_id
+            self.hydrate_recurrent_prefix_cache_from_disk(new_thread_id)

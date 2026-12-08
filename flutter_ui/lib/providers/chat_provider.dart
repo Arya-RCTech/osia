@@ -83,9 +83,27 @@ class ChatProvider extends ChangeNotifier {
   Map<String, dynamic>? _lastTokenUsage;
   Map<String, dynamic>? get lastTokenUsage => _lastTokenUsage;
 
-  int _cumulativeContextTokens = 0;
   String? _previousTurnModelId;
   String? _currentTurnModelId;
+
+  int? get activeContextTokens {
+    final u = _lastTokenUsage;
+    if (u == null) return null;
+    final v = (u['active_tokens'] as num?)?.toInt() ?? (u['total_tokens'] as num?)?.toInt();
+    return v;
+  }
+
+  int get activeContextLimit {
+    final u = _lastTokenUsage;
+    final fromEvent = (u?['max_context_tokens'] as num?)?.toInt();
+    if (fromEvent != null && fromEvent > 0) return fromEvent;
+    final mid = (u?['model_id'] as String?) ?? _currentTurnModelId ?? _selectedModel;
+    final match = _availableModels.where((m) => m.id == mid);
+    if (match.isNotEmpty && match.first.maxContextTokens > 0) {
+      return match.first.maxContextTokens;
+    }
+    return 32768;
+  }
 
   int? _pinnedMessageId;
   int? get pinnedMessageId => _pinnedMessageId;
@@ -285,6 +303,11 @@ class ChatProvider extends ChangeNotifier {
 
   /// Switch the active model by ID.
   void setModel(String modelId) {
+    if (modelId != _selectedModel && modelId != 'auto') {
+      _previousTurnModelId = null;
+      _currentTurnModelId = modelId;
+      _lastTokenUsage = null;
+    }
     _selectedModel = modelId;
     _currentModelShort = _availableModels
         .firstWhere((m) => m.id == modelId,
@@ -299,7 +322,8 @@ class ChatProvider extends ChangeNotifier {
       (m) => m.id == _selectedModel,
       orElse: () => const ModelInfo(id: '', displayName: ''),
     );
-    return model.provider.toLowerCase() == 'koboldcpp';
+    final prov = model.provider.toLowerCase();
+    return prov == 'koboldcpp' || prov == 'llama_server';
   }
 
   List<String> _activeLocalModels = [];
@@ -346,15 +370,41 @@ class ChatProvider extends ChangeNotifier {
   int _refreshKey = 0;
   int get refreshKey => _refreshKey;
 
-  // Throttle timer — prevents per-token notifyListeners() from flooding
-  // the Flutter main thread with full rebuilds at 50+ fps.
-  // All chunk notifications within a 50ms window are coalesced into one.
+  // Adaptive backpressure-aware throttle timer:
+  // Coalesces rapid streaming chunks and waits for the current frame to finish
+  // painting before scheduling the next rebuild, preventing UI-thread starvation
+  // on large streaming Markdown tables and keeping hardware gauges & Stop responsive.
   Timer? _streamRebuildTimer;
+  bool _frameInFlight = false;
+  bool _pendingNotifyAfterFrame = false;
+
+  int _streamingThrottleMs() {
+    if (_messages.isEmpty) return 50;
+    final last = _messages.last;
+    if (!last.isStreaming) return 50;
+    final len = last.content.length + (last.thinkContent?.length ?? 0);
+    if (len > 5000) return 200;
+    if (len > 2000) return 110;
+    return 50;
+  }
 
   void _notifyThrottled() {
-    if (_streamRebuildTimer?.isActive ?? false) return; // already pending
-    _streamRebuildTimer = Timer(const Duration(milliseconds: 50), () {
+    if (_frameInFlight) {
+      _pendingNotifyAfterFrame = true;
+      return;
+    }
+    if (_streamRebuildTimer?.isActive ?? false) return;
+    _streamRebuildTimer = Timer(Duration(milliseconds: _streamingThrottleMs()), () {
+      _frameInFlight = true;
+      _pendingNotifyAfterFrame = false;
       notifyListeners();
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        _frameInFlight = false;
+        if (_pendingNotifyAfterFrame) {
+          _pendingNotifyAfterFrame = false;
+          _notifyThrottled();
+        }
+      });
     });
   }
 
@@ -620,7 +670,6 @@ bool _isGenerating = false;
     _status = AppStatus.thinking;
     _statusMessage = 'Thinking...';
     _isGenerating = true;
-    _lastTokenUsage = null; // Clear previous usage for the new turn
     notifyListeners();
 
     // Add empty AI message
@@ -687,18 +736,28 @@ bool _isGenerating = false;
           }
           _notifyThrottled();
         } else if (chunk['type'] == 'confirm') {
+          if (_splitThink(rawBuffer).inThink) {
+            rawBuffer += '</think>';
+            _applyThink(aiMessage, rawBuffer);
+          }
           aiMessage.metadata ??= {};
           final confirmations = (aiMessage.metadata!['pending_confirmations'] as List<dynamic>?) ?? <dynamic>[];
           final taskId = chunk['task_id']?.toString() ?? '';
+          final existingIdx = confirmations.indexWhere((c) => c is Map && c['task_id'] == taskId);
+          final existingOffset = (existingIdx >= 0 && confirmations[existingIdx] is Map)
+              ? (confirmations[existingIdx]['content_offset'] as int?)
+              : null;
           final confirmEntry = <String, dynamic>{
             'task_id': taskId,
             'action': chunk['action'] ?? '',
             'preview': chunk['preview'] ?? '',
             'args': chunk['args'],
             'status': 'pending', // 'pending' | 'approved' | 'denied'
+            // Anchor card at the exact character offset emitted so far so post-approval
+            // text streams chronologically underneath it instead of pushing the card down.
+            'content_offset': existingOffset ?? aiMessage.content.length,
           };
 
-          final existingIdx = confirmations.indexWhere((c) => c is Map && c['task_id'] == taskId);
           if (existingIdx >= 0) {
             confirmations[existingIdx] = confirmEntry;
           } else {
@@ -718,8 +777,7 @@ bool _isGenerating = false;
           if (modelId != null) {
             _currentTurnModelId = modelId;
             if (_previousTurnModelId != null && _previousTurnModelId != modelId) {
-              // Routed model differs from previous turn — refresh context calculator
-              _cumulativeContextTokens = 0;
+              // Routed model differs from previous turn — refresh active context display
               _lastTokenUsage = null;
             }
           }
@@ -729,22 +787,22 @@ bool _isGenerating = false;
           }
           _notifyThrottled();
         } else if (chunk['type'] == 'token_usage') {
-          // Token budget details
+          // Live active context window update (pre-turn payload or mid-turn tool loop)
           aiMessage.metadata ??= {};
           aiMessage.metadata!['token_usage'] = chunk;
 
-          final promptTokens = (chunk['prompt_tokens'] as int?) ?? (chunk['total_tokens'] as int?) ?? 0;
+          final activeTokens = (chunk['active_tokens'] as num?)?.toInt() ??
+              (chunk['prompt_tokens'] as num?)?.toInt() ??
+              (chunk['total_tokens'] as num?)?.toInt() ??
+              0;
           final modelId = (chunk['model_id'] as String?) ?? _currentTurnModelId;
+          final maxCtx = (chunk['max_context_tokens'] as num?)?.toInt();
 
-          final isSameModel = _previousTurnModelId != null &&
-                              modelId != null &&
-                              _previousTurnModelId == modelId;
-
-          final displayTokens = isSameModel ? (_cumulativeContextTokens + promptTokens) : promptTokens;
           _lastTokenUsage = {
-            'total_tokens': displayTokens,
-            'prompt_tokens': promptTokens,
-            'is_same_model': isSameModel,
+            'active_tokens': activeTokens,
+            'total_tokens': activeTokens,
+            'prompt_tokens': activeTokens,
+            if (maxCtx != null && maxCtx > 0) 'max_context_tokens': maxCtx,
             'model_id': modelId,
           };
           _notifyThrottled();
@@ -769,25 +827,25 @@ bool _isGenerating = false;
             }
           }
 
-          final outputTokens = (chunk['output_tokens'] as int?) ?? 0;
-          final promptTokens = (chunk['prompt_tokens'] as int?) ?? (_lastTokenUsage?['prompt_tokens'] as int? ?? 0);
+          final outputTokens = (chunk['output_tokens'] as num?)?.toInt() ?? 0;
+          final promptTokens = (chunk['prompt_tokens'] as num?)?.toInt() ??
+              (_lastTokenUsage?['prompt_tokens'] as num?)?.toInt() ??
+              0;
+          final activeTokens = (chunk['active_tokens'] as num?)?.toInt() ??
+              (chunk['total_tokens'] as num?)?.toInt() ??
+              (promptTokens + outputTokens);
+          final maxCtx = (chunk['max_context_tokens'] as num?)?.toInt() ??
+              (_lastTokenUsage?['max_context_tokens'] as num?)?.toInt();
           final modelId = (chunk['model_id'] as String?) ?? _currentTurnModelId;
 
-          final isSameModel = _previousTurnModelId != null &&
-                              modelId != null &&
-                              _previousTurnModelId == modelId;
-
-          if (isSameModel) {
-            _cumulativeContextTokens += (promptTokens + outputTokens);
-          } else {
-            _cumulativeContextTokens = promptTokens + outputTokens;
-          }
           _previousTurnModelId = modelId;
 
           _lastTokenUsage = {
-            'total_tokens': _cumulativeContextTokens,
+            'active_tokens': activeTokens,
+            'total_tokens': activeTokens,
             'prompt_tokens': promptTokens,
             'output_tokens': outputTokens,
+            if (maxCtx != null && maxCtx > 0) 'max_context_tokens': maxCtx,
             'model_id': modelId,
           };
           _notifyThrottled();
@@ -843,7 +901,6 @@ bool _isGenerating = false;
 
   void selectModel(String modelValue) {
     if (modelValue != _selectedModel && modelValue != 'auto') {
-      _cumulativeContextTokens = 0;
       _previousTurnModelId = null;
       _lastTokenUsage = null;
     }
@@ -898,7 +955,6 @@ bool _isGenerating = false;
     _status = AppStatus.thinking;
     _statusMessage = 'Loading thread...';
     _messages = [];
-    _cumulativeContextTokens = 0;
     _previousTurnModelId = null;
     _currentTurnModelId = null;
     _lastTokenUsage = null;
@@ -982,7 +1038,6 @@ bool _isGenerating = false;
       // Switch to the new thread
       _activeThreadId = newId;
       _messages = [];
-      _cumulativeContextTokens = 0;
       _previousTurnModelId = null;
       _currentTurnModelId = null;
       _lastTokenUsage = null;

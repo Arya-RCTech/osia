@@ -1,3 +1,4 @@
+import 'dart:math' as math;
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 import '../../providers/chat_provider.dart';
@@ -10,41 +11,74 @@ class TopBar extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final provider = context.watch<ChatProvider>();
+    final leftWidget = _buildStatusIndicator(provider);
+    final centerWidget = Wrap(
+      spacing: 8,
+      runSpacing: 8,
+      crossAxisAlignment: WrapCrossAlignment.center,
+      children: [
+        _buildPersonaDropdown(provider),
+        _buildModelDropdown(provider),
+        if (provider.isSelectedModelRunning) _buildStopButton(context, provider),
+      ],
+    );
+    final rightWidget = provider.currentModelShort.isNotEmpty
+        ? Row(mainAxisSize: MainAxisSize.min, children: [
+            Flexible(
+              child: Text(
+                provider.currentModelShort,
+                overflow: TextOverflow.ellipsis,
+                style: const TextStyle(color: OsiaColors.textMuted, fontSize: 12),
+              ),
+            ),
+            if (provider.activeContextTokens != null) ...[
+              const SizedBox(width: 8),
+              _ContextWindowBadge(
+                usedTokens: provider.activeContextTokens!,
+                maxTokens: provider.activeContextLimit,
+              ),
+            ],
+          ])
+        : const SizedBox.shrink();
+
     return Container(
       width: double.infinity,
       padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
-      child: Wrap(
-        alignment: WrapAlignment.spaceBetween,
-        crossAxisAlignment: WrapCrossAlignment.center,
-        spacing: 10,
-        runSpacing: 8,
-        children: [
-          _buildStatusIndicator(provider),
-          Wrap(
-            spacing: 8,
-            runSpacing: 8,
-            crossAxisAlignment: WrapCrossAlignment.center,
-            children: [
-              _buildPersonaDropdown(provider),
-              _buildModelDropdown(provider),
-              if (provider.isSelectedModelRunning) _buildStopButton(context, provider),
-            ],
-          ),
-          if (provider.currentModelShort.isNotEmpty)
-            Row(mainAxisSize: MainAxisSize.min, children: [
-              Text(provider.currentModelShort,
-                  style: const TextStyle(color: OsiaColors.textMuted, fontSize: 12)),
-              if (provider.lastTokenUsage != null) ...[
-                const SizedBox(width: 8),
-                _Glass(
-                  radius: 8,
-                  padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
-                  child: Text('${provider.lastTokenUsage!['total_tokens']} ctx',
-                      style: OsiaText.mono(size: 10.5, color: OsiaColors.textSecondary)),
+      child: LayoutBuilder(
+        builder: (context, constraints) {
+          if (constraints.maxWidth >= 680) {
+            return Row(
+              children: [
+                Expanded(
+                  child: Align(
+                    alignment: Alignment.centerLeft,
+                    child: leftWidget,
+                  ),
+                ),
+                const SizedBox(width: 10),
+                centerWidget,
+                const SizedBox(width: 10),
+                Expanded(
+                  child: Align(
+                    alignment: Alignment.centerRight,
+                    child: rightWidget,
+                  ),
                 ),
               ],
-            ]),
-        ],
+            );
+          }
+          return Wrap(
+            alignment: WrapAlignment.spaceBetween,
+            crossAxisAlignment: WrapCrossAlignment.center,
+            spacing: 10,
+            runSpacing: 8,
+            children: [
+              leftWidget,
+              centerWidget,
+              if (provider.currentModelShort.isNotEmpty) rightWidget,
+            ],
+          );
+        },
       ),
     );
   }
@@ -145,6 +179,140 @@ class TopBar extends StatelessWidget {
       ),
     );
   }
+}
+
+/// Active model context window pill: hard numbers (`used / max ctx`) + usage ring.
+class _ContextWindowBadge extends StatelessWidget {
+  final int usedTokens;
+  final int maxTokens;
+
+  const _ContextWindowBadge({
+    required this.usedTokens,
+    required this.maxTokens,
+  });
+
+  static String _formatInt(int value) {
+    final s = value.toString();
+    final buf = StringBuffer();
+    for (var i = 0; i < s.length; i++) {
+      final posFromRight = s.length - i;
+      if (i > 0 && posFromRight % 3 == 0) {
+        buf.write(',');
+      }
+      buf.write(s[i]);
+    }
+    return buf.toString();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final limit = maxTokens > 0 ? maxTokens : 32768;
+    final ratio = (usedTokens / limit).clamp(0.0, 1.0);
+    final Color ringColor;
+    if (ratio >= 0.85) {
+      ringColor = OsiaColors.statusError;
+    } else if (ratio >= 0.60) {
+      ringColor = OsiaColors.statusThinking;
+    } else {
+      ringColor = OsiaColors.statusReady;
+    }
+
+    final usedStr = _formatInt(usedTokens);
+    final limitStr = _formatInt(limit);
+
+    return Tooltip(
+      message: '$usedStr / $limitStr ctx',
+      preferBelow: true,
+      verticalOffset: 14,
+      triggerMode: TooltipTriggerMode.tap,
+      showDuration: const Duration(seconds: 2),
+      waitDuration: const Duration(milliseconds: 120),
+      decoration: BoxDecoration(
+        color: OsiaColors.surfaceVariant,
+        borderRadius: BorderRadius.circular(8),
+        border: Border.all(color: Colors.white.withValues(alpha: 0.12)),
+      ),
+      textStyle: OsiaText.mono(size: 11, color: OsiaColors.textPrimary),
+      child: MouseRegion(
+        cursor: SystemMouseCursors.click,
+        child: _Glass(
+          radius: 8,
+          padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Text(
+                usedStr,
+                style: OsiaText.mono(
+                  size: 10.5,
+                  color: ratio >= 0.85 ? OsiaColors.statusError : OsiaColors.textSecondary,
+                ),
+              ),
+              const SizedBox(width: 6),
+              SizedBox(
+                width: 14,
+                height: 14,
+                child: CustomPaint(
+                  painter: _ContextUsageRingPainter(
+                    progress: ratio,
+                    color: ringColor,
+                    trackColor: Colors.white.withValues(alpha: 0.14),
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _ContextUsageRingPainter extends CustomPainter {
+  final double progress;
+  final Color color;
+  final Color trackColor;
+
+  const _ContextUsageRingPainter({
+    required this.progress,
+    required this.color,
+    required this.trackColor,
+  });
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    const strokeWidth = 2.1;
+    final center = Offset(size.width / 2, size.height / 2);
+    final radius = (math.min(size.width, size.height) - strokeWidth) / 2;
+
+    final trackPaint = Paint()
+      ..color = trackColor
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = strokeWidth;
+    canvas.drawCircle(center, radius, trackPaint);
+
+    if (progress > 0) {
+      final arcPaint = Paint()
+        ..color = color
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = strokeWidth
+        ..strokeCap = StrokeCap.round;
+      final sweep = 2 * math.pi * progress.clamp(0.0, 1.0);
+      canvas.drawArc(
+        Rect.fromCircle(center: center, radius: radius),
+        -math.pi / 2,
+        sweep,
+        false,
+        arcPaint,
+      );
+    }
+  }
+
+  @override
+  bool shouldRepaint(_ContextUsageRingPainter oldDelegate) =>
+      oldDelegate.progress != progress ||
+      oldDelegate.color != color ||
+      oldDelegate.trackColor != trackColor;
 }
 
 /// Translucent rounded "glass" container.

@@ -981,6 +981,7 @@ class ToolRegistry:
         result: Any,
         max_tokens: Optional[int] = None,
         count_tokens_fn: Optional[Callable[[str], int]] = None,
+        max_tokens_cap: Optional[int] = None,
     ) -> dict:
         """
         Projects and truncates tool output to protect LLM context windows.
@@ -1001,8 +1002,12 @@ class ToolRegistry:
             budget = max_tokens
         elif canonical_name == "search_document":
             budget = 3500
+        elif canonical_name == "list_directory":
+            budget = 3000
         elif canonical_name == "read_file":
             budget = 2500
+        elif canonical_name == "run_shell":
+            budget = 2000
         elif canonical_name == "inspect_file_metadata":
             budget = 1500
         elif canonical_name in ("fetch_url", "memory_query", "search_tools"):
@@ -1011,6 +1016,8 @@ class ToolRegistry:
             budget = 1800
         else:
             budget = 1000
+        if max_tokens_cap is not None:
+            budget = min(budget, max(120, max_tokens_cap))
 
         def _tok_count(s: str) -> int:
             if not s:
@@ -1021,6 +1028,40 @@ class ToolRegistry:
                 except Exception:
                     pass
             return max(1, len(s) // 4)
+
+        def _serialized_toks(obj: Any) -> int:
+            return _tok_count(json.dumps(obj, separators=(",", ":")))
+
+        def _shrink_text_to_fit(field_name: str, marker_text: str) -> None:
+            """Shrink projected[field_name] proportionally until the full JSON payload fits budget."""
+            val = projected.get(field_name)
+            if not isinstance(val, str) or not val:
+                return
+            for _ in range(6):
+                total_toks = _serialized_toks(projected)
+                if total_toks <= budget:
+                    break
+                val_json_toks = _tok_count(json.dumps(val))
+                overhead = max(0, total_toks - val_json_toks)
+                target_field_toks = max(60, budget - overhead - 16)
+                if val_json_toks <= target_field_toks:
+                    # Shrink slightly even if overhead is close so we make progress
+                    max_chars = max(120, int(len(val) * 0.80))
+                else:
+                    ratio = target_field_toks / max(1, val_json_toks)
+                    max_chars = max(120, int(len(val) * ratio * 0.90))
+                    if max_chars >= len(val):
+                        max_chars = max(120, int(len(val) * 0.80))
+                head_chars = int(max_chars * 0.75)
+                tail_chars = int(max_chars * 0.25)
+                if len(val) > (head_chars + tail_chars + len(marker_text)):
+                    val = val[:head_chars] + marker_text + val[-tail_chars:]
+                elif max_chars < len(val):
+                    val = val[:max(80, max_chars)] + "\n[... Output truncated ...]"
+                else:
+                    break
+                projected["truncated"] = True
+                projected[field_name] = val
 
         # 1. Text fields: content, stdout, stderr, results (if string), table
         text_fields = ["content", "stdout", "stderr", "table"]
@@ -1036,14 +1077,14 @@ class ToolRegistry:
             head_lines_keep = 55
             tail_lines_keep = 10
         else:
-            line_trunc_threshold = 85
-            head_lines_keep = 60
-            tail_lines_keep = 20
+            line_trunc_threshold = 120
+            head_lines_keep = 85
+            tail_lines_keep = 25
 
         for field in text_fields:
             if field in projected and isinstance(projected[field], str):
                 val = projected[field]
-                if _tok_count(val) > budget:
+                if _serialized_toks(projected) > budget and _tok_count(json.dumps(val)) > max(60, budget // 2):
                     lines = val.splitlines()
                     if len(lines) > line_trunc_threshold:
                         omitted = len(lines) - (head_lines_keep + tail_lines_keep)
@@ -1052,46 +1093,21 @@ class ToolRegistry:
                         projected["truncated"] = True
                         projected[field] = val
 
-                    # If still over budget, middle-slice using observed token density (up to 2 passes)
-                    for _ in range(2):
-                        curr_toks = _tok_count(val)
-                        if curr_toks <= budget:
-                            break
-                        ratio = budget / max(1, curr_toks)
-                        max_chars = min(budget * 4, max(200, int(len(val) * ratio * 0.92)))
-                        head_chars = int(max_chars * 0.75)
-                        tail_chars = int(max_chars * 0.25)
-                        char_marker = "\n[... Output truncated. Narrow your query ...]\n"
-                        if len(val) > (head_chars + tail_chars + len(char_marker)):
-                            val = val[:head_chars] + char_marker + val[-tail_chars:]
-                        else:
-                            val = val[:max(100, max_chars)] + "\n[... Output truncated ...]"
-                        projected["truncated"] = True
-                        projected[field] = val
+                    _shrink_text_to_fit(field, "\n[... Output truncated. Narrow your query ...]\n")
 
         # 2. List fields: files, dirs, matches
         for list_field in ("files", "dirs", "matches"):
             if list_field in projected and isinstance(projected[list_field], list):
                 lst = projected[list_field]
-                if _tok_count(json.dumps(projected, separators=(",", ":"))) > budget and len(lst) > 80:
-                    omitted = len(lst) - 80
-                    lst = lst[:60] + lst[-20:]
-                    projected[list_field] = lst
-                    projected["truncated"] = True
-                    projected["omitted_items"] = projected.get("omitted_items", 0) + omitted
-
-                # If still over budget or list has <= 80 items but large elements, iteratively shrink
+                # Iteratively shrink proportionally using observed token ratio so as many
+                # items as fit within budget are preserved (no blind chop at 80 items).
                 min_floor = min(5, len(lst))
-                while (
-                    _tok_count(json.dumps(projected, separators=(",", ":"))) > budget
-                    and len(lst) > min_floor
-                ):
-                    target_len = max(min_floor, int(len(lst) * 0.75))
-                    if target_len >= len(lst):
-                        target_len = len(lst) - 1
-                    if target_len < min_floor:
-                        target_len = min_floor
-
+                while len(lst) > min_floor:
+                    curr_toks = _serialized_toks(projected)
+                    if curr_toks <= budget:
+                        break
+                    ratio = budget / max(1, curr_toks)
+                    target_len = max(min_floor, min(len(lst) - 1, int(len(lst) * ratio * 0.90)))
                     head_count = max(1, int(target_len * 0.75))
                     tail_count = max(0, target_len - head_count)
                     new_lst = lst[:head_count] + (lst[-tail_count:] if tail_count > 0 else [])
@@ -1104,7 +1120,7 @@ class ToolRegistry:
                     projected["omitted_items"] = projected.get("omitted_items", 0) + shrink_omitted
 
                 # If still over budget even at min_floor (e.g. huge match texts), clamp per-item strings and drop trailing items
-                if _tok_count(json.dumps(projected, separators=(",", ":"))) > budget and lst:
+                if _serialized_toks(projected) > budget and lst:
                     per_item_chars = max(120, int((budget * 3) / max(1, len(lst))))
                     clamped_lst = []
                     for item in lst:
@@ -1123,7 +1139,7 @@ class ToolRegistry:
                     lst = clamped_lst
                     projected[list_field] = lst
 
-                    while _tok_count(json.dumps(projected, separators=(",", ":"))) > budget and len(lst) > 1:
+                    while _serialized_toks(projected) > budget and len(lst) > 1:
                         lst = lst[:-1]
                         projected[list_field] = lst
                         projected["truncated"] = True
@@ -1268,24 +1284,51 @@ class ToolRegistry:
                             break
                         projected["truncated"] = True
 
-            # Safety net if any other unprojected field still pushes serialized output over budget
-            if _tok_count(json.dumps(projected, separators=(",", ":"))) > budget:
+            # Safety net if any other unprojected field still pushes serialized output over budget:
+            # First proportionally shrink any large string fields (never collapse to 100-char stubs!)
+            if _serialized_toks(projected) > budget:
+                str_keys = sorted(
+                    [
+                        k for k, v in projected.items()
+                        if k not in ("ok", "truncated", "omitted_items", "error", "status")
+                        and isinstance(v, str) and len(v) > 120
+                    ],
+                    key=lambda k: len(projected[k]),
+                    reverse=True,
+                )
+                for k in str_keys:
+                    if _serialized_toks(projected) <= budget:
+                        break
+                    _shrink_text_to_fit(k, "\n[... Output truncated ...]\n")
+
+            if _serialized_toks(projected) > budget:
                 for k in list(projected.keys()):
                     if k in ("ok", "truncated", "omitted_items", "error", "status"):
                         continue
-                    if _tok_count(json.dumps(projected, separators=(",", ":"))) <= budget:
+                    if _serialized_toks(projected) <= budget:
                         break
                     val = projected[k]
                     if isinstance(val, list) and len(val) > 0:
-                        projected["omitted_items"] = projected.get("omitted_items", 0) + len(val)
-                        projected[k] = []
-                        projected["truncated"] = True
+                        while _serialized_toks(projected) > budget and len(val) > 1:
+                            new_len = max(1, int(len(val) * 0.6))
+                            if new_len >= len(val):
+                                new_len = len(val) - 1
+                            projected["omitted_items"] = projected.get("omitted_items", 0) + (len(val) - new_len)
+                            val = val[:new_len]
+                            projected[k] = val
+                            projected["truncated"] = True
+                        if _serialized_toks(projected) > budget and val:
+                            projected["omitted_items"] = projected.get("omitted_items", 0) + len(val)
+                            projected[k] = []
+                            projected["truncated"] = True
                     elif isinstance(val, dict) and len(val) > 0:
                         projected[k] = {}
                         projected["truncated"] = True
                     elif isinstance(val, str) and len(val) > 120:
-                        projected[k] = val[:100] + "..."
-                        projected["truncated"] = True
+                        _shrink_text_to_fit(k, "\n[... Output truncated ...]\n")
+                        if _serialized_toks(projected) > budget and len(str(projected[k])) > 120:
+                            projected[k] = str(projected[k])[:100] + "..."
+                            projected["truncated"] = True
 
         return projected
 

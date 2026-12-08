@@ -43,7 +43,7 @@ _ACTIVE_SLOT_BY_PORT: dict[int, tuple[int, str]] = {}
 # Cache whether a given llama-server binary supports `--load-mode` (e.g., DirectIO `dio`)
 _LOAD_MODE_SUPPORT_CACHE: dict[str, bool] = {}
 
-_DEFAULT_SLOT_CACHE_MAX_GB = 2.0
+_DEFAULT_SLOT_CACHE_MAX_GB = 5.0
 
 
 def _supports_load_mode(executable: Path) -> bool:
@@ -77,10 +77,18 @@ def _supports_load_mode(executable: Path) -> bool:
 
 
 def resolve_models_dir() -> Path:
-    """Resolve the GGUF models directory (honors OSIA_MODELS_DIR; prefers llm_models/)."""
+    """Resolve the GGUF models directory (OSIA_MODELS_DIR > settings.json > llm_models/)."""
     env_dir = os.environ.get("OSIA_MODELS_DIR", "").strip()
     if env_dir:
         return Path(env_dir).expanduser().resolve()
+
+    try:
+        from app_settings import app_settings
+        cfg_dir = str(app_settings.get("models_dir", "") or "").strip()
+        if cfg_dir:
+            return Path(cfg_dir).expanduser().resolve()
+    except Exception:
+        pass
 
     for cand in (
         _PROJECT_ROOT / "llm_models",
@@ -187,7 +195,7 @@ def build_llama_server_cmd(
         ]
         load_mode_cfg = cfg.get("load_mode")
         if load_mode_cfg not in (False, "none", "off"):
-            desired_mode = str(load_mode_cfg) if load_mode_cfg else ("dio" if plat == "win32" else "")
+            desired_mode = str(load_mode_cfg) if load_mode_cfg else "dio"
             if desired_mode and _supports_load_mode(executable):
                 cmd.extend(["--load-mode", desired_mode])
         return cmd
@@ -220,11 +228,11 @@ def build_llama_server_cmd(
     if quantkv:
         cmd.extend(["-ctk", str(quantkv), "-ctv", str(quantkv)])
 
-    # DirectIO streams GGUF weights from NVMe straight into VRAM without bloating 16 GB Windows RAM
-    # Guarded via --help probe so older upstream CUDA/Vulkan builds without --load-mode don't fail
+    # DirectIO streams GGUF weights from NVMe straight into VRAM on both Windows & Linux,
+    # guarded via --help probe so older upstream CUDA/Vulkan builds without --load-mode don't fail.
     load_mode_cfg = cfg.get("load_mode")
     if load_mode_cfg not in (False, "none", "off"):
-        desired_mode = str(load_mode_cfg) if load_mode_cfg else ("dio" if plat == "win32" else "")
+        desired_mode = str(load_mode_cfg) if load_mode_cfg else "dio"
         if desired_mode and _supports_load_mode(executable):
             cmd.extend(["--load-mode", desired_mode])
 
@@ -241,21 +249,39 @@ def build_llama_server_cmd(
         cmd.append("--jinja")
 
     if cfg.get("chat_template_file"):
-        cmd.extend(["--chat-template-file", str(models_dir / cfg["chat_template_file"])])
+        tpl_path = models_dir / cfg["chat_template_file"]
+        if tpl_path.is_file():
+            cmd.extend(["--chat-template-file", str(tpl_path)])
+        else:
+            fallback_tpl = _PROJECT_ROOT / "llm_models" / cfg["chat_template_file"]
+            if fallback_tpl.is_file():
+                cmd.extend(["--chat-template-file", str(fallback_tpl)])
+            else:
+                print(f"⚠️ [llama_server] chat_template_file missing for {model_id}: {tpl_path} — using GGUF embedded template.")
 
     if cfg.get("mmproj_filename"):
-        cmd.extend(["--mmproj", str(models_dir / cfg["mmproj_filename"])])
+        mmproj_path = models_dir / cfg["mmproj_filename"]
+        if mmproj_path.is_file():
+            cmd.extend(["--mmproj", str(mmproj_path)])
+            if cfg.get("mmproj_offload") is False:
+                cmd.append("--no-mmproj-offload")
+        else:
+            print(f"⚠️ [llama_server] mmproj file missing for {model_id}: {mmproj_path} — falling back to text-only mode.")
 
     # Native speculative MTP decoding (external draft model or built-in MTP head)
     if cfg.get("mtp_filename"):
-        cmd.extend([
-            "--spec-type", "draft-mtp",
-            "-md", str(models_dir / cfg["mtp_filename"]),
-            "-ngld", "99",
-            "--spec-draft-n-max", str(cfg.get("draft_max", 4)),
-        ])
-        if quantkv:
-            cmd.extend(["-ctkd", str(quantkv), "-ctvd", str(quantkv)])
+        mtp_path = models_dir / cfg["mtp_filename"]
+        if mtp_path.is_file():
+            cmd.extend([
+                "--spec-type", "draft-mtp",
+                "-md", str(mtp_path),
+                "-ngld", "99",
+                "--spec-draft-n-max", str(cfg.get("draft_max", 4)),
+            ])
+            if quantkv:
+                cmd.extend(["-ctkd", str(quantkv), "-ctvd", str(quantkv)])
+        else:
+            print(f"⚠️ [llama_server] MTP draft file missing for {model_id}: {mtp_path} — starting without speculative draft model.")
     elif cfg.get("usemtp"):
         cmd.extend([
             "--spec-type", "draft-mtp",
@@ -731,6 +757,93 @@ def save_slot_async(
                     _enforce_slot_cache_lru(keep_bin=bin_path)
             except Exception as e:
                 print(f"⚠️ [slot_cache] Save failed for {bin_name}: {e}")
+
+    threading.Thread(target=_worker, daemon=True).start()
+
+
+def get_active_gpu_model_and_port() -> tuple[str, int] | None:
+    """Return (model_id, port) for the currently running local GPU llama-server, if any."""
+    for m_id, proc in list(_ACTIVE_PROCESSES.items()):
+        if proc.poll() is not None:
+            continue
+        cfg = registry.get(m_id)
+        if not cfg:
+            continue
+        gguf = str(cfg.get("gguf_filename", "")).lower()
+        if "embed" in m_id.lower() or "embed" in gguf or cfg.get("gpulayers") == 0:
+            continue
+        port = cfg.get("port")
+        if port:
+            return (m_id, port)
+    # Fallback: check _ACTIVE_SLOT_BY_PORT
+    for port, (_tid, m_id) in list(_ACTIVE_SLOT_BY_PORT.items()):
+        if _is_llama_server_healthy(port):
+            return (m_id, port)
+    return None
+
+
+def restore_slot_after_cancel(thread_id: int | None = None) -> None:
+    """Invalidate dirty Slot 0 after turn cancellation and restore the last clean SSD slot.
+
+    Under `--ctx-checkpoints 1`, cancelling mid-turn leaves llama-server's single
+    DeltaNet/KV checkpoint inside the aborted turn. Without restoring the last clean
+    `.bin` snapshot, the next turn rolls back to token 0 and re-prefills the entire
+    conversation from scratch.
+    """
+    if not is_llama_server_enabled():
+        return
+
+    active = get_active_gpu_model_and_port()
+    if active is None:
+        return
+    model_id, port = active
+
+    # Resolve target thread_id from argument or currently tracked slot owner
+    slot_owner = _ACTIVE_SLOT_BY_PORT.get(port)
+    target_tid = thread_id if thread_id is not None else (slot_owner[0] if slot_owner else None)
+
+    # Immediately mark Slot 0 dirty so any immediate next turn waits for clean restore
+    _ACTIVE_SLOT_BY_PORT.pop(port, None)
+
+    if target_tid is None:
+        return
+
+    bin_path, _, bin_name = slot_paths(target_tid, model_id)
+    if not bin_path.exists() or bin_path.stat().st_size <= 1024:
+        return
+
+    def _worker() -> None:
+        # Give llama-server a brief moment to unwind the aborted HTTP stream & release Slot 0
+        time.sleep(0.20)
+        with _SLOT_IO_LOCK:
+            if not _is_llama_server_healthy(port):
+                return
+            desired = (target_tid, model_id)
+            if _ACTIVE_SLOT_BY_PORT.get(port) == desired:
+                return
+            for attempt in range(1, 4):
+                t0 = time.perf_counter()
+                try:
+                    r = requests.post(
+                        f"http://127.0.0.1:{port}/slots/0?action=restore",
+                        json={"filename": bin_name},
+                        timeout=30.0,
+                    )
+                    if r.status_code == 200:
+                        info = r.json()
+                        n_rest = info.get("n_restored", 0)
+                        ms = (info.get("timings") or {}).get("restore_ms") or ((time.perf_counter() - t0) * 1000.0)
+                        _ACTIVE_SLOT_BY_PORT[port] = desired
+                        try:
+                            os.utime(bin_path, None)
+                        except OSError:
+                            pass
+                        print(f"⚡ [slot_cache] Restored clean slot after cancel: {bin_name} ({n_rest} tokens in {ms:.0f} ms)")
+                        return
+                except Exception as e:
+                    if attempt == 3:
+                        print(f"⚠️ [slot_cache] Post-cancel restore failed for {bin_name}: {e}")
+                time.sleep(0.30 * attempt)
 
     threading.Thread(target=_worker, daemon=True).start()
 

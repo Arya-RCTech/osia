@@ -337,7 +337,7 @@ class StreamProcessor:
                 ollama_gen = transport.call_stream(model_id, messages, thinking, tools)
                 async for chunk in ollama_gen:
                     if yielded_length == 0 and len(raw_response) == 0:
-                        print(f"⏱️ [stream_processor.py] First kobold chunk yielded at: {time.perf_counter() - t_sp_start:.3f}s")
+                        print(f"⏱️ [stream_processor.py] First local chunk yielded at: {time.perf_counter() - t_sp_start:.3f}s")
                     if isinstance(chunk, dict) and "tool_calls" in chunk:
                         if allow_tool_parsing:
                             has_tool_calls = True
@@ -446,7 +446,15 @@ class StreamProcessor:
             user_visible_response, internal_note_content = StreamProcessor._extract_scratchpad(state, raw_response)
             thread_name = StreamProcessor._extract_thread_title(raw_response)
             if thread_name:
-                state.rename_thread(target_thread_id, thread_name)
+                allow_rename = (
+                    state.should_auto_rename_thread(target_thread_id)
+                    if hasattr(state, "should_auto_rename_thread")
+                    else True
+                )
+                if allow_rename:
+                    state.rename_thread(target_thread_id, thread_name)
+                else:
+                    thread_name = None
 
             doc_descriptions = StreamProcessor._extract_doc_descriptions(raw_response)
             if doc_descriptions:
@@ -513,7 +521,14 @@ class StreamProcessor:
                 print("⚠️ Stream interrupted! Saving partial response...")
                 user_visible_response, internal_note_content = StreamProcessor._extract_scratchpad(state, raw_response)
                 thread_name = StreamProcessor._extract_thread_title(raw_response)
-                if thread_name: state.rename_thread(target_thread_id, thread_name)
+                if thread_name:
+                    allow_rename = (
+                        state.should_auto_rename_thread(target_thread_id)
+                        if hasattr(state, "should_auto_rename_thread")
+                        else True
+                    )
+                    if allow_rename:
+                        state.rename_thread(target_thread_id, thread_name)
                 state.save_interaction(user_message, user_visible_response, internal_note_content, attachments=attachments)
                 interaction_saved = True
             raise

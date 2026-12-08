@@ -8,6 +8,40 @@
       enable_thinking is toggled without raising template exceptions. -#}
 {%- set image_count = namespace(value=0) %}
 {%- set video_count = namespace(value=0) %}
+{%- macro render_json_inner(v) %}
+    {%- if v is mapping %}
+        {{- '{' }}
+        {%- for _k, _v in v|items %}
+            {{- _k | tojson | safe }}{{- ': ' }}{{- _v | tojson | safe }}{%- if not loop.last %}{{- ', ' }}{%- endif %}
+        {%- endfor %}
+        {{- '}' }}
+    {%- elif v is iterable and v is not string %}
+        {{- '[' }}
+        {%- for _el in v %}
+            {{- _el | tojson | safe }}{%- if not loop.last %}{{- ', ' }}{%- endif %}
+        {%- endfor %}
+        {{- ']' }}
+    {%- else %}
+        {{- v | tojson | safe }}
+    {%- endif %}
+{%- endmacro %}
+{%- macro render_json_arg(v) %}
+    {%- if v is mapping %}
+        {{- '{' }}
+        {%- for _k, _v in v|items %}
+            {{- _k | tojson | safe }}{{- ': ' }}{{- render_json_inner(_v) }}{%- if not loop.last %}{{- ', ' }}{%- endif %}
+        {%- endfor %}
+        {{- '}' }}
+    {%- elif v is iterable and v is not string %}
+        {{- '[' }}
+        {%- for _el in v %}
+            {{- render_json_inner(_el) }}{%- if not loop.last %}{{- ', ' }}{%- endif %}
+        {%- endfor %}
+        {{- ']' }}
+    {%- else %}
+        {{- v | tojson | safe }}
+    {%- endif %}
+{%- endmacro %}
 {%- macro render_content(content, do_vision_count, is_system_content=false) %}
     {%- if content is string %}
         {{- content }}
@@ -125,14 +159,8 @@
                         {{- '<parameter=' + args_name + '>\n' }}
                         {%- if args_value is string %}
                             {{- args_value }}
-                        {%- elif args_value is iterable and args_value is not mapping %}
-                            {{- '[' }}
-                            {%- for _el in args_value %}
-                                {{- _el | tojson | safe }}{%- if not loop.last %}{{ ', ' }}{%- endif %}
-                            {%- endfor %}
-                            {{- ']' }}
                         {%- else %}
-                            {{- args_value | tojson | safe }}
+                            {{- render_json_arg(args_value) }}
                         {%- endif %}
                         {{- '\n</parameter>\n' }}
                     {%- endfor %}

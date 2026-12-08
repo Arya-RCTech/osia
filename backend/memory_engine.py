@@ -1776,6 +1776,13 @@ class MemoryEngine:
             if not new_summary:
                 return None
 
+            if not self._is_valid_delta_summary(new_summary, previous_summary):
+                print(
+                    f"⚠️ Summariser ({cheap_model}) returned truncated/stub output "
+                    f"({len(new_summary)} chars); keeping previous rolling summary."
+                )
+                return None
+
             print(f"\n📬 SUMMARISER RESPONSE:")
             print(new_summary)
             print("------------------------------------------\n")
@@ -1785,3 +1792,32 @@ class MemoryEngine:
         except Exception as e:
             print(f"⚠️ Summariser ({cheap_model}) failed: {e}")
             return None
+
+    @staticmethod
+    def _is_valid_delta_summary(new_summary: str, previous_summary: str = "") -> bool:
+        """Reject empty, truncated, or mid-clause stub summaries before overwriting rolling_summary."""
+        cleaned = (new_summary or "").strip()
+        if not cleaned:
+            return False
+
+        words = cleaned.split()
+        if len(cleaned) < 40 or len(words) < 8:
+            return False
+
+        lines = [ln.strip() for ln in cleaned.splitlines() if ln.strip()]
+        dangling_endings = ("–", "—", "-", ":", ",", "(", "[", "**")
+        ends_dangling = bool(lines) and any(lines[-1].endswith(tok) for tok in dangling_endings)
+        # Count substantive lines (excluding pure time-bucket headers like **[Past hour]**)
+        body_lines = [
+            ln for ln in lines
+            if not re.match(r"^(?:\*\*|#+)?\s*\[[^\]]+\]\s*(?:\*\*)?:?$", ln)
+        ]
+        if ends_dangling and (len(body_lines) <= 1 or len(words) < 20):
+            return False
+
+        prev_clean = (previous_summary or "").strip()
+        if prev_clean and prev_clean != "Session just started." and len(prev_clean) >= 150:
+            if len(cleaned) < min(80, int(len(prev_clean) * 0.25)):
+                return False
+
+        return True

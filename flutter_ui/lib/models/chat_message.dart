@@ -84,6 +84,7 @@ class ModelInfo {
   final bool supportsThinking;
   final bool isDefault;
   final bool multimodal;
+  final int maxContextTokens;
 
   const ModelInfo({
     required this.id,
@@ -92,6 +93,7 @@ class ModelInfo {
     this.supportsThinking = false,
     this.isDefault = false,
     this.multimodal = false,
+    this.maxContextTokens = 32768,
   });
 
   /// Alias getters so existing dropdown code using .label / .value keeps working.
@@ -106,6 +108,7 @@ class ModelInfo {
       supportsThinking: (json['supports_thinking'] as bool?) ?? false,
       isDefault: (json['is_default'] as bool?) ?? false,
       multimodal: (json['multimodal'] as bool?) ?? false,
+      maxContextTokens: (json['max_context_tokens'] as num?)?.toInt() ?? 32768,
     );
   }
 }

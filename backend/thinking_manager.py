@@ -43,15 +43,23 @@ def apply_thinking_config_groq(model_id: str, kwargs: dict, thinking: bool):
 
 def apply_thinking_config_koboldcpp(model_id: str, kwargs: dict, thinking: bool):
     """
-    Applies thinking and sampling parameters for local KoboldCpp models (e.g., Gemma 4, Qwen 3.8).
+    Applies thinking and sampling parameters for local llama-server / KoboldCpp models
+    (e.g., Gemma 4, Ternary-Bonsai-2.5, Qwen 3.5).
     Mutates kwargs in place.
     """
     supports_thinking = registry.supports_thinking(model_id)
-    cfg = registry.get(model_id)
+    cfg = registry.get(model_id) or {}
     is_qwen = "qwen" in model_id.lower() or "bonsai" in model_id.lower()
 
     if "extra_body" not in kwargs:
         kwargs["extra_body"] = {}
+
+    # Keep DRY disabled (0.0) for tool-calling / shell / file-path agents:
+    # DRY penalizes any token that previously followed a repeated n-gram
+    # (e.g. `/storage/emulated/` -> bans `0`, forcing `1..9, a..z`; `.flac` -> `.fluc`).
+    kwargs["dry_multiplier"] = 0.0
+    kwargs["repeat_penalty"] = 1.0
+    kwargs["repetition_penalty"] = 1.0
 
     if is_qwen:
         # Check thinking level from models.json (defaults to low for minimal thinking)
@@ -68,8 +76,6 @@ def apply_thinking_config_koboldcpp(model_id: str, kwargs: dict, thinking: bool)
             kwargs["top_k"] = 20
             kwargs["min_p"] = 0.0
             kwargs["presence_penalty"] = 0.0
-            kwargs["repetition_penalty"] = 1.0
-            kwargs["repeat_penalty"] = 1.0
         else:
             template_kwargs = {
                 "enable_thinking": False,
@@ -77,13 +83,13 @@ def apply_thinking_config_koboldcpp(model_id: str, kwargs: dict, thinking: bool)
                 "reasoning_effort": "none"
             }
             # HuggingFace recommended sampling for Qwen Instruct (non-thinking) mode
+            # Keep presence_penalty moderate (0.5 vs 1.5) so long structured tables/lists
+            # in low-bit quants (e.g. Bonsai Q2_0) don't trigger premature EOS (<|im_end|>).
             kwargs["temperature"] = 0.7
             kwargs["top_p"] = 0.80
             kwargs["top_k"] = 20
             kwargs["min_p"] = 0.0
-            kwargs["presence_penalty"] = 1.5
-            kwargs["repetition_penalty"] = 1.0
-            kwargs["repeat_penalty"] = 1.0
+            kwargs["presence_penalty"] = 0.5
 
         kwargs["extra_body"]["chat_template_kwargs"] = template_kwargs
         kwargs["chat_template_kwargs"] = template_kwargs
@@ -94,7 +100,7 @@ def apply_thinking_config_koboldcpp(model_id: str, kwargs: dict, thinking: bool)
 
     # Standard OpenAI SDK demands custom fields be tucked under extra_body, 
     # but since our llm_transport uses raw httpx requests, we also set it at the top-level 
-    # so KoboldCpp receives it correctly!
+    # so KoboldCpp / llama-server receives it correctly!
     template_kwargs = {
         "enable_thinking": thinking,
         "preserve_thinking": thinking
