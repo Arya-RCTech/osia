@@ -329,6 +329,7 @@ class ChatProvider extends ChangeNotifier {
   List<String> _activeLocalModels = [];
   bool get isSelectedModelRunning => _activeLocalModels.contains(_selectedModel);
 
+  final Set<String> _stoppingLocalModels = {};
   Timer? _healthPollingTimer;
   void _startHealthPolling() {
     _healthPollingTimer?.cancel();
@@ -338,7 +339,10 @@ class ChatProvider extends ChangeNotifier {
         if (health != null) {
           final dynamic activeLocal = health['active_local_models'];
           if (activeLocal != null && activeLocal is List) {
-            final newActive = activeLocal.map((e) => e.toString()).toList();
+            final newActive = activeLocal
+                .map((e) => e.toString())
+                .where((m) => !_stoppingLocalModels.contains(m))
+                .toList();
             // Only notify if there's a change to avoid unnecessary rebuilds
             if (newActive.length != _activeLocalModels.length || 
                 !newActive.every((e) => _activeLocalModels.contains(e))) {
@@ -354,6 +358,7 @@ class ChatProvider extends ChangeNotifier {
   Future<void> stopLocalModel() async {
     if (_selectedModel.isEmpty) return;
     final modelToStop = _selectedModel;
+    _stoppingLocalModels.add(modelToStop);
     _activeLocalModels.remove(modelToStop);
     notifyListeners();
 
@@ -361,6 +366,8 @@ class ChatProvider extends ChangeNotifier {
       await _api.stopModel(modelToStop);
     } catch (e) {
       debugPrint('Failed to stop local model: $e');
+    } finally {
+      _stoppingLocalModels.remove(modelToStop);
     }
   }
 

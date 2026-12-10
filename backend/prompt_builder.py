@@ -512,7 +512,14 @@ class PromptBuilder:
                                     hasattr(state, "get_recurrent_prefix_cache")
                                     and bool(state.get_recurrent_prefix_cache(target_thread_id))
                                 )
-                                if has_warm_rcache:
+                                in_flight = getattr(state, "_local_turn_in_flight", None)
+                                local_turn_in_flight = (
+                                    isinstance(in_flight, tuple)
+                                    and len(in_flight) == 2
+                                    and bool(in_flight[0])
+                                    and in_flight[1] == target_thread_id
+                                )
+                                if has_warm_rcache or local_turn_in_flight:
                                     # Defer prefix mutation AND advance watermark so summariser doesn't re-fire every turn
                                     state._pending_summary = (target_thread_id, new_summary, target_anchor)
                                     state._pending_summary_pointer = max(
@@ -634,13 +641,14 @@ Profile: {state.user_profile}
                 turn_context_parts.append(f"<long_term_memory>\n{retrieved_context}\n</long_term_memory>")
             if msg_count == 0:
                 turn_context_parts.append("""<thread_naming>
-This is the FIRST message in a new conversation thread. You MUST include a short title for this conversation.
+This is the FIRST message in a new conversation thread. You MUST include a short title for this conversation on THIS FIRST REPLY ONLY.
 Format: <thread_title>Your Short Title Here</thread_title>
 Rules:
 - 3 to 6 words maximum
 - Capture the core topic/intent of the user's message
 - No quotes, no punctuation at the end
 - Place this tag at the very end of your response, AFTER the scratchpad
+- NEVER emit <thread_title> or [thread_title] on any subsequent turn in this thread
 </thread_naming>""")
 
             if verbatim_doc_to_inject:

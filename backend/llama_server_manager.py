@@ -34,11 +34,19 @@ _PROJECT_ROOT = Path(__file__).resolve().parent.parent
 _ACTIVE_PROCESSES: dict[str, subprocess.Popen] = {}
 _PROCESS_LOCKS: dict[str, threading.Lock] = {}
 _STARTING_MODELS: set[str] = set()
+_STOPPING_MODELS: set[str] = set()
 _GLOBAL_LOCK = threading.Lock()
 _SLOT_IO_LOCK = threading.Lock()
+_DIRTY_SLOT_LOCK = threading.Lock()
 
 # Track which (thread_id, model_id) currently resides in slot 0 per port
 _ACTIVE_SLOT_BY_PORT: dict[int, tuple[int, str]] = {}
+
+# Track throttled unsaved turns per port so they flush on thread switch, shutdown, or idle
+_DIRTY_SLOTS: dict[int, dict[str, Any]] = {}
+_SLOT_IDLE_TIMERS: dict[int, threading.Timer] = {}
+_GENERATION_ACTIVE_COUNT = 0
+_GENERATION_EPOCH = 0
 
 # Cache whether a given llama-server binary supports `--load-mode` (e.g., DirectIO `dio`)
 _LOAD_MODE_SUPPORT_CACHE: dict[str, bool] = {}
@@ -123,6 +131,7 @@ def resolve_llama_server_executable(platform_str: str | None = None) -> Path | N
     candidates = [
         _PROJECT_ROOT / "llama_rocm" / exe_name,
         _PROJECT_ROOT / "llama_server" / exe_name,
+        _PROJECT_ROOT / "llama_vulkan" / exe_name,
         models_dir / exe_name,
     ]
     for cand in candidates:
@@ -172,6 +181,18 @@ def build_llama_server_cmd(
     context_size = cfg.get("max_context_tokens")
     port = cfg.get("port")
     gguf = str(cfg.get("gguf_filename") or "")
+
+    import qwen4_profile
+    if qwen4_profile.is_qwen4_model(model_id, cfg):
+        return qwen4_profile.build_qwen4_llama_server_cmd(
+            model_id=model_id,
+            executable=executable,
+            model_path=model_path,
+            models_dir=models_dir,
+            cfg=cfg,
+            slot_cache_dir=slot_cache_dir,
+            platform_str=plat,
+        )
 
     is_embed = ("embed" in model_id.lower() or "embed" in gguf.lower())
     if is_embed:
@@ -454,8 +475,6 @@ def ensure_model_running(model_id: str) -> bool:
             cfg=cfg,
             slot_cache_dir=slot_dir,
         )
-        print(f"🚀 Starting llama-server for {model_id} on port {port} | flags: {' '.join(cmd[1:])}")
-
         popen_kwargs: dict[str, Any] = {
             "cwd": str(executable.parent),
             "stdout": subprocess.PIPE,
@@ -464,6 +483,17 @@ def ensure_model_running(model_id: str) -> bool:
             "bufsize": 1,
             "errors": "replace",
         }
+        import qwen4_profile
+        direct_io_note = ""
+        if qwen4_profile.is_qwen4_model(model_id, cfg):
+            q4_env = qwen4_profile.build_qwen4_subprocess_env(
+                executable=executable,
+                cfg=cfg,
+            )
+            popen_kwargs["env"] = q4_env
+            dio_label = q4_env.get("LLAMA_MOE_CACHE_DIRECT_IO", "auto")
+            direct_io_note = f" | LLAMA_MOE_CACHE_DIRECT_IO={dio_label}"
+        print(f"🚀 Starting llama-server for {model_id} on port {port}{direct_io_note} | flags: {' '.join(cmd[1:])}")
         if sys.platform == "win32":
             popen_kwargs["creationflags"] = (
                 getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
@@ -479,7 +509,7 @@ def ensure_model_running(model_id: str) -> bool:
             important_keywords = (
                 "rocm0:", "vulkan0:", "cuda0:", "using device",
                 "prompt eval time", "eval time =", "slot ", "kv buffer size",
-                "creating mtp", "error:", "failed", "out of memory",
+                "creating mtp", "moe cache", "direct i/o", "error:", "failed", "out of memory",
             )
             try:
                 if p.stdout:
@@ -522,16 +552,34 @@ def ensure_model_running(model_id: str) -> bool:
         return False
 
 
+def is_model_stopping(model_id: str) -> bool:
+    """Return True while shutdown_model() is flushing slots / terminating model_id."""
+    with _GLOBAL_LOCK:
+        return model_id in _STOPPING_MODELS
+
+
 def shutdown_model(model_id: str) -> bool:
-    port = registry.get_port(model_id)
-    proc = _ACTIVE_PROCESSES.pop(model_id, None)
-    if proc is not None:
-        _terminate_proc(proc, model_id)
-    if port:
-        _ACTIVE_SLOT_BY_PORT.pop(port, None)
-        if is_port_in_use(port):
-            _force_free_port(port, model_id)
-    return True
+    with _GLOBAL_LOCK:
+        _STOPPING_MODELS.add(model_id)
+    try:
+        # Flush any throttled dirty slot for this model before tearing down the server
+        try:
+            flush_dirty_slot(model_id=model_id, sync=True)
+        except Exception:
+            pass
+        port = registry.get_port(model_id)
+        proc = _ACTIVE_PROCESSES.pop(model_id, None)
+        if proc is not None:
+            _terminate_proc(proc, model_id)
+        if port:
+            _discard_dirty_slot(port=port)
+            _ACTIVE_SLOT_BY_PORT.pop(port, None)
+            if is_port_in_use(port):
+                _force_free_port(port, model_id)
+        return True
+    finally:
+        with _GLOBAL_LOCK:
+            _STOPPING_MODELS.discard(model_id)
 
 
 def shutdown_all() -> None:
@@ -619,6 +667,7 @@ def clear_all_slots() -> dict[str, Any]:
     """Delete all saved SSD slot .bin and .rcache.json files and clear active slot tracking."""
     slot_dir = resolve_slot_cache_dir()
     removed = 0
+    _discard_dirty_slot()
     with _SLOT_IO_LOCK:
         for p in list(slot_dir.glob("*.bin")) + list(slot_dir.glob("*.rcache.json")):
             try:
@@ -684,6 +733,9 @@ def restore_slot_if_needed(model_id: str, port: int, thread_id: int | None) -> b
     if _ACTIVE_SLOT_BY_PORT.get(port) == desired:
         return False
 
+    # If a different thread's dirty slot is still in Slot 0 on this port, flush it first
+    flush_dirty_slot(port=port, sync=True)
+
     bin_path, _, bin_name = slot_paths(thread_id, model_id)
     with _SLOT_IO_LOCK:
         if _ACTIVE_SLOT_BY_PORT.get(port) == desired:
@@ -720,45 +772,263 @@ def restore_slot_if_needed(model_id: str, port: int, thread_id: int | None) -> b
         return False
 
 
+def _drop_file_page_cache(path: Path) -> None:
+    """On Linux, advise kernel to evict a saved slot .bin from RAM page cache so it
+    does not push mmap'd MoE experts or Engram tables out of 16 GB system RAM."""
+    if not hasattr(os, "posix_fadvise") or not hasattr(os, "POSIX_FADV_DONTNEED"):
+        return
+    if not path.is_file():
+        return
+    fd: int | None = None
+    try:
+        fd = os.open(str(path), os.O_RDONLY)
+        os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
+    except OSError:
+        pass
+    finally:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+
+def _cancel_idle_timer_locked(port: int) -> None:
+    timer = _SLOT_IDLE_TIMERS.pop(port, None)
+    if timer is not None:
+        try:
+            timer.cancel()
+        except Exception:
+            pass
+
+
+def begin_generation_turn() -> None:
+    """Mark a chat turn active and cancel all pending idle slot-cache timers so
+    a background `/slots/0?action=save` can never fire mid-generation or mid-tool."""
+    global _GENERATION_ACTIVE_COUNT, _GENERATION_EPOCH
+    with _DIRTY_SLOT_LOCK:
+        _GENERATION_ACTIVE_COUNT += 1
+        _GENERATION_EPOCH += 1
+        for p in list(_SLOT_IDLE_TIMERS.keys()):
+            _cancel_idle_timer_locked(p)
+
+
+def end_generation_turn() -> None:
+    """Mark a chat turn finished (pairs with begin_generation_turn)."""
+    global _GENERATION_ACTIVE_COUNT
+    with _DIRTY_SLOT_LOCK:
+        _GENERATION_ACTIVE_COUNT = max(0, _GENERATION_ACTIVE_COUNT - 1)
+
+
+def _is_idle_save_blocked(expected_epoch: int | None = None) -> bool:
+    """Return True if a turn is active, epoch advanced, or a tool confirmation is pending."""
+    with _DIRTY_SLOT_LOCK:
+        if _GENERATION_ACTIVE_COUNT > 0:
+            return True
+        if expected_epoch is not None and _GENERATION_EPOCH != expected_epoch:
+            return True
+    try:
+        from tools.api import pending_tools
+        if pending_tools:
+            return True
+    except Exception:
+        pass
+    return False
+
+
+def _discard_dirty_slot(
+    port: int | None = None,
+    thread_id: int | None = None,
+    model_id: str | None = None,
+) -> None:
+    with _DIRTY_SLOT_LOCK:
+        for p in list(_DIRTY_SLOTS.keys()):
+            entry = _DIRTY_SLOTS[p]
+            if port is not None and p != port:
+                continue
+            if thread_id is not None and entry.get("thread_id") != thread_id:
+                continue
+            if model_id is not None and entry.get("model_id") != model_id:
+                continue
+            _DIRTY_SLOTS.pop(p, None)
+            _cancel_idle_timer_locked(p)
+        if port is not None and port not in _DIRTY_SLOTS:
+            _cancel_idle_timer_locked(port)
+        elif port is None and thread_id is None and model_id is None:
+            for p in list(_SLOT_IDLE_TIMERS.keys()):
+                _cancel_idle_timer_locked(p)
+
+
+def _save_slot_now(
+    model_id: str,
+    port: int,
+    thread_id: int,
+    rcache_payload: dict[str, Any] | None = None,
+) -> bool:
+    """Synchronously persist Slot 0 KV/DeltaNet state to SSD and drop cold page-cache pages."""
+    bin_path, sidecar_path, bin_name = slot_paths(thread_id, model_id)
+    with _SLOT_IO_LOCK:
+        if not _is_llama_server_healthy(port):
+            return False
+        owner = _ACTIVE_SLOT_BY_PORT.get(port)
+        if owner is not None and owner != (thread_id, model_id):
+            # Slot 0 has already switched to a different thread/model; skip stale save
+            return False
+        t0 = time.perf_counter()
+        try:
+            r = requests.post(
+                f"http://127.0.0.1:{port}/slots/0?action=save",
+                json={"filename": bin_name},
+                timeout=30.0,
+            )
+            if r.status_code == 200:
+                _ACTIVE_SLOT_BY_PORT[port] = (thread_id, model_id)
+                if rcache_payload is not None:
+                    serializable = dict(rcache_payload)
+                    if isinstance(serializable.get("tools_sig"), tuple):
+                        serializable["tools_sig"] = list(serializable["tools_sig"])
+                    tmp = sidecar_path.with_suffix(".json.tmp")
+                    tmp.write_text(json.dumps(serializable), encoding="utf-8")
+                    os.replace(tmp, sidecar_path)
+                sz_mb = bin_path.stat().st_size / (1024 ** 2) if bin_path.exists() else 0.0
+                elapsed_ms = (time.perf_counter() - t0) * 1000.0
+                _drop_file_page_cache(bin_path)
+                print(f"💾 [slot_cache] Saved {bin_name} ({sz_mb:.0f} MB in {elapsed_ms:.0f} ms)")
+                _enforce_slot_cache_lru(keep_bin=bin_path)
+                return True
+        except Exception as e:
+            print(f"⚠️ [slot_cache] Save failed for {bin_name}: {e}")
+    return False
+
+
+def flush_dirty_slot(
+    port: int | None = None,
+    thread_id: int | None = None,
+    model_id: str | None = None,
+    sync: bool = True,
+) -> bool:
+    """Flush any throttled/deferred slot saves matching the given filter."""
+    if not is_llama_server_enabled():
+        return False
+    to_flush: list[tuple[int, dict[str, Any]]] = []
+    with _DIRTY_SLOT_LOCK:
+        for p in list(_DIRTY_SLOTS.keys()):
+            entry = _DIRTY_SLOTS[p]
+            if port is not None and p != port:
+                continue
+            if thread_id is not None and entry.get("thread_id") != thread_id:
+                continue
+            if model_id is not None and entry.get("model_id") != model_id:
+                continue
+            to_flush.append((p, _DIRTY_SLOTS.pop(p)))
+            _cancel_idle_timer_locked(p)
+    if not to_flush:
+        return False
+
+    flushed_any = False
+    for p, entry in to_flush:
+        m_id = str(entry["model_id"])
+        tid = int(entry["thread_id"])
+        payload = entry.get("rcache_payload")
+        if sync:
+            if _save_slot_now(m_id, p, tid, payload):
+                flushed_any = True
+        else:
+            threading.Thread(
+                target=_save_slot_now,
+                args=(m_id, p, tid, payload),
+                daemon=True,
+            ).start()
+            flushed_any = True
+    return flushed_any
+
+
 def save_slot_async(
     model_id: str,
     port: int,
     thread_id: int | None,
     rcache_payload: dict[str, Any] | None = None,
+    force: bool = False,
 ) -> None:
-    """Persist slot 0 KV/DeltaNet state to Gen 4 SSD asynchronously after a completed turn."""
+    """Persist slot 0 KV/DeltaNet state to SSD asynchronously (throttled when configured).
+
+    Models with `slot_save_interval > 1` (e.g., Qwen 4's 500-700 MB slots) save on Turn 1,
+    every N turns, after `slot_save_idle_s` seconds of inactivity, and synchronously on
+    thread switch or server shutdown—preventing per-turn RAM page-cache thrashing.
+    """
     if thread_id is None or not is_llama_server_enabled():
         return
-    bin_path, sidecar_path, bin_name = slot_paths(thread_id, model_id)
+    bin_path, _, bin_name = slot_paths(thread_id, model_id)
+    cfg = registry.get(model_id) or {}
+    interval = max(1, int(cfg.get("slot_save_interval", 1) or 1))
+    idle_s = float(cfg.get("slot_save_idle_s", 180.0) or 0.0)
+    large_ctx_tokens = int(cfg.get("slot_save_large_ctx_tokens", 0) or 0)
+    last_n_tokens = int((rcache_payload or {}).get("last_n_tokens") or 0)
+    is_large_ctx = large_ctx_tokens > 0 and last_n_tokens >= large_ctx_tokens
 
-    def _worker() -> None:
-        with _SLOT_IO_LOCK:
-            if not _is_llama_server_healthy(port):
-                return
-            t0 = time.perf_counter()
-            try:
-                r = requests.post(
-                    f"http://127.0.0.1:{port}/slots/0?action=save",
-                    json={"filename": bin_name},
-                    timeout=30.0,
+    # Mark Slot 0 ownership immediately even if disk flush is deferred
+    _ACTIVE_SLOT_BY_PORT[port] = (thread_id, model_id)
+
+    has_existing_bin = bin_path.exists() and bin_path.stat().st_size > 1024
+    should_save_now = force or interval <= 1 or not has_existing_bin
+
+    with _DIRTY_SLOT_LOCK:
+        prev = _DIRTY_SLOTS.get(port)
+        if prev and prev.get("thread_id") == thread_id and prev.get("model_id") == model_id:
+            turns = int(prev.get("turns_since_save", 0)) + 1
+        else:
+            turns = 1
+
+        # Above large_ctx_tokens (e.g. 32K+ where .bin is 850MB-1.4GB), skip periodic
+        # mid-chat writes and only save on thread switch, shutdown, or long idle.
+        hit_periodic_interval = (not is_large_ctx) and (turns >= interval)
+
+        if should_save_now or hit_periodic_interval:
+            _DIRTY_SLOTS.pop(port, None)
+            _cancel_idle_timer_locked(port)
+            do_save = True
+        else:
+            _DIRTY_SLOTS[port] = {
+                "model_id": model_id,
+                "thread_id": thread_id,
+                "rcache_payload": rcache_payload,
+                "turns_since_save": turns,
+            }
+            _cancel_idle_timer_locked(port)
+            scheduled_epoch = _GENERATION_EPOCH
+            if idle_s > 0:
+                def _on_idle(
+                    target_port: int = port,
+                    target_tid: int = thread_id,
+                    target_mid: str = model_id,
+                    target_epoch: int = scheduled_epoch,
+                ) -> None:
+                    if _is_idle_save_blocked(expected_epoch=target_epoch):
+                        return
+                    flush_dirty_slot(port=target_port, thread_id=target_tid, model_id=target_mid, sync=False)
+
+                timer = threading.Timer(idle_s, _on_idle)
+                timer.daemon = True
+                timer.start()
+                _SLOT_IDLE_TIMERS[port] = timer
+            do_save = False
+            if is_large_ctx:
+                print(
+                    f"⏳ [slot_cache] Deferred {bin_name} save "
+                    f"(large ctx {last_n_tokens} tok; flush on thread switch, shutdown, or {idle_s:.0f}s idle)"
                 )
-                if r.status_code == 200:
-                    _ACTIVE_SLOT_BY_PORT[port] = (thread_id, model_id)
-                    if rcache_payload is not None:
-                        serializable = dict(rcache_payload)
-                        if isinstance(serializable.get("tools_sig"), tuple):
-                            serializable["tools_sig"] = list(serializable["tools_sig"])
-                        tmp = sidecar_path.with_suffix(".json.tmp")
-                        tmp.write_text(json.dumps(serializable), encoding="utf-8")
-                        os.replace(tmp, sidecar_path)
-                    sz_mb = bin_path.stat().st_size / (1024 ** 2) if bin_path.exists() else 0.0
-                    elapsed_ms = (time.perf_counter() - t0) * 1000.0
-                    print(f"💾 [slot_cache] Saved {bin_name} ({sz_mb:.0f} MB in {elapsed_ms:.0f} ms)")
-                    _enforce_slot_cache_lru(keep_bin=bin_path)
-            except Exception as e:
-                print(f"⚠️ [slot_cache] Save failed for {bin_name}: {e}")
+            else:
+                print(
+                    f"⏳ [slot_cache] Deferred {bin_name} save "
+                    f"({turns}/{interval} turns; idle flush in {idle_s:.0f}s)"
+                )
 
-    threading.Thread(target=_worker, daemon=True).start()
+    if do_save:
+        threading.Thread(
+            target=_save_slot_now,
+            args=(model_id, port, thread_id, rcache_payload),
+            daemon=True,
+        ).start()
 
 
 def get_active_gpu_model_and_port() -> tuple[str, int] | None:
@@ -803,6 +1073,7 @@ def restore_slot_after_cancel(thread_id: int | None = None) -> None:
     target_tid = thread_id if thread_id is not None else (slot_owner[0] if slot_owner else None)
 
     # Immediately mark Slot 0 dirty so any immediate next turn waits for clean restore
+    _discard_dirty_slot(port=port)
     _ACTIVE_SLOT_BY_PORT.pop(port, None)
 
     if target_tid is None:
@@ -850,6 +1121,7 @@ def restore_slot_after_cancel(thread_id: int | None = None) -> None:
 
 def delete_thread_slots(thread_id: int) -> None:
     """Remove all saved SSD slot files belonging to a deleted thread."""
+    _discard_dirty_slot(thread_id=thread_id)
     slot_dir = resolve_slot_cache_dir()
     prefix = f"t{thread_id}_"
     for p in slot_dir.glob(f"{prefix}*"):

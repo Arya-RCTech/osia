@@ -109,7 +109,7 @@ class ApiService {
     try {
       final resp = await _client
           .post(Uri.parse('$baseUrl/api/v1/models/$modelId/stop'))
-          .timeout(const Duration(seconds: 10));
+          .timeout(const Duration(seconds: 25));
       if (resp.statusCode == 200) {
         final data = jsonDecode(resp.body) as Map<String, dynamic>;
         return data['success'] as bool? ?? false;

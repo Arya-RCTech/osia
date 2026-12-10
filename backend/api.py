@@ -381,6 +381,11 @@ async def chat_stream(req: ChatRequest):
                 cur_task = asyncio.current_task()
                 _active_stream_task = cur_task
                 try:
+                    import llama_server_manager
+                    llama_server_manager.begin_generation_turn()
+                except Exception:
+                    pass
+                try:
                     print(f"⏱️ [api.py] Acquired _chat_lock at: {time.perf_counter() - t_api_start:.3f}s")
                     from hardware_monitor import hardware_monitor
                     t_turn_start = time.perf_counter()
@@ -391,6 +396,12 @@ async def chat_stream(req: ChatRequest):
                             ttft_recorded = True
                         yield f"data: {json.dumps(chunk)}\n\n"
                 finally:
+                    try:
+                        import llama_server_manager
+                        llama_server_manager.end_generation_turn()
+                    except Exception:
+                        pass
+                    setattr(eng.state, "_local_turn_in_flight", None)
                     if _active_stream_task is cur_task:
                         _active_stream_task = None
         except asyncio.CancelledError:
@@ -886,9 +897,12 @@ def health():
     summary_preview = (eng.rolling_summary or "")[:200]
     
     import kobold_manager
+    import llama_server_manager
     active_models = []
     for model_id in registry.all_models():
         if registry.provider_for(model_id) in ("llama_server", "koboldcpp"):
+            if llama_server_manager.is_model_stopping(model_id):
+                continue
             port = registry.get_port(model_id)
             if port and kobold_manager.is_port_in_use(port):
                 active_models.append(model_id)
@@ -934,8 +948,9 @@ def _reload_engine_clients() -> None:
 
 
 def _local_models_disk_status() -> list[dict]:
-    import kobold_manager
-    kobold_dir = kobold_manager.resolve_kobold_dir()
+    import llama_server_manager
+    import qwen4_profile
+    models_dir = llama_server_manager.resolve_models_dir()
     items: list[dict] = []
     for model_id, cfg in registry.all_models().items():
         if cfg.get("provider") not in ("llama_server", "koboldcpp"):
@@ -943,9 +958,10 @@ def _local_models_disk_status() -> list[dict]:
         gguf = cfg.get("gguf_filename")
         if not gguf:
             continue
-        gguf_path = kobold_dir / gguf
+        gguf_path = models_dir / gguf
         exists = gguf_path.exists()
-        size_gb = round(gguf_path.stat().st_size / (1024 ** 3), 2) if exists else 0.0
+        total_bytes = qwen4_profile.total_model_size_bytes(gguf_path) if exists else 0
+        size_gb = round(total_bytes / (1024 ** 3), 2) if exists else 0.0
         items.append({
             "id": model_id,
             "display_name": cfg.get("display_name", model_id),

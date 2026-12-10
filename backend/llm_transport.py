@@ -76,7 +76,8 @@ def _sanitize_kobold_messages(model_id: str, messages: list, thinking: bool) -> 
                 for part in content:
                     if isinstance(part, dict) and part.get("type") == "text" and isinstance(part.get("text"), str):
                         part["text"] = _neutralize_gemma_control_tokens(part["text"])
-        if not thinking and "bonsai" not in model_id.lower() and "gemma" not in model_id.lower():
+        mid_low = (model_id or "").lower()
+        if not thinking and "bonsai" not in mid_low and "gemma" not in mid_low and "qwen4" not in mid_low:
             new_msg.pop("reasoning_content", None)
         payload_messages.append(new_msg)
     return payload_messages
@@ -479,8 +480,13 @@ class LLMTransport:
                 # When Bonsai/Qwen templates open '<think>\n' inside add_generation_prompt,
                 # llama-server may stream reasoning tokens inside delta.content up to '</think>'.
                 in_reasoning = False
+                # Qwen 4 uses `--reasoning-format deepseek` natively (streams delta.reasoning_content),
+                # so it must NOT trigger the legacy inline `<think>` content-buffering heuristic.
+                mid_low_stream = model_id.lower()
                 is_qwen_think_prompt = bool(
-                    thinking and ("bonsai" in model_id.lower() or "qwen" in model_id.lower())
+                    thinking
+                    and "qwen4" not in mid_low_stream
+                    and ("bonsai" in mid_low_stream or "qwen" in mid_low_stream)
                 )
                 in_inline_think = False
                 inline_think_checked = False

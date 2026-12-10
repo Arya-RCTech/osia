@@ -79,6 +79,69 @@ class ContextEngine:
         active_packs = tool_registry.resolve_active_tool_packs(user_message, prompt_type, persona_tools)
         return bool(active_packs)
 
+    def _resolve_turn_tools(
+        self,
+        resolved_model: str,
+        user_message: str,
+        prompt_type: str,
+        tool_names: list[str],
+        sticky_packs: list[str],
+        has_active_doc: bool,
+    ) -> tuple[list[str], list[str], list[str]]:
+        """Resolve (fresh_packs, active_packs, active_tool_names) for a turn.
+
+        - Local models with `dynamic_tool_packs: true` (e.g. Qwen 4 MoE) use dynamic
+          domain-pack routing to keep llama-server's lazy GBNF grammar small (4-6 schemas
+          instead of 22). Once a warm rcache reaches 6k+ tokens, already-cached packs are
+          retained monotonically so TTL expiry never triggers a full re-prefill.
+        - Other local models pin all canonical packs so Token 0 never mutates across turns.
+        - Cloud models use dynamic domain-pack routing with sticky TTL.
+        """
+        is_local = registry.provider_for(resolved_model) in ("llama_server", "koboldcpp")
+        model_cfg = registry.get(resolved_model) or {}
+        is_dynamic_local = bool(is_local and model_cfg.get("dynamic_tool_packs", False))
+
+        if is_local and tool_names and not is_dynamic_local:
+            from tools.tool_registry import CANONICAL_PACK_ORDER
+            fresh_packs: list[str] = []
+            active_packs = list(CANONICAL_PACK_ORDER)
+            active_tool_names = [
+                t for t in tool_registry.get_tools_for_packs(active_packs, tool_names)
+                if t != "search_tools"
+            ]
+            return fresh_packs, active_packs, active_tool_names
+
+        fresh_packs = tool_registry.resolve_active_tool_packs(
+            user_message, prompt_type, tool_names,
+            sticky_packs=[], has_active_doc=has_active_doc,
+        )
+        active_packs = tool_registry.resolve_active_tool_packs(
+            user_message, prompt_type, tool_names,
+            sticky_packs=sticky_packs, has_active_doc=has_active_doc,
+        )
+
+        if is_dynamic_local and hasattr(self.state, "get_recurrent_prefix_cache"):
+            rcache = self.state.get_recurrent_prefix_cache(self.state.current_thread_id)
+            if (
+                rcache
+                and rcache.get("model_id") == resolved_model
+                and int(rcache.get("last_n_tokens") or 0) >= 6000
+            ):
+                from tools.tool_registry import CANONICAL_PACK_ORDER, DEFAULT_TOOL_DOMAINS
+                cached_packs = {
+                    DEFAULT_TOOL_DOMAINS.get(str(t), "core")
+                    for t in (rcache.get("tools_sig") or ())
+                    if DEFAULT_TOOL_DOMAINS.get(str(t)) in CANONICAL_PACK_ORDER
+                }
+                if cached_packs:
+                    merged = set(active_packs) | cached_packs
+                    if "fs_write" in merged:
+                        merged.add("fs_read")
+                    active_packs = [p for p in CANONICAL_PACK_ORDER if p in merged]
+
+        active_tool_names = tool_registry.get_tools_for_packs(active_packs, tool_names)
+        return fresh_packs, active_packs, active_tool_names
+
     @staticmethod
     def _log_tool_batch_requested(iteration: int, batch_items: list[dict], turn_total_requested: int) -> None:
         """Logs requested tool names, per-turn counts, and pre-execution blocks without full schemas."""
@@ -278,27 +341,25 @@ class ContextEngine:
                 if pins.get("pinned_doc_hash"):
                     has_active_doc = True
 
+        # Pre-hydrate disk rcache before tool pack resolution & PromptBuilder
+        if (
+            registry.provider_for(resolved_model) in ("llama_server", "koboldcpp")
+            and hasattr(self.state, "hydrate_recurrent_prefix_cache_from_disk")
+        ):
+            self.state.hydrate_recurrent_prefix_cache_from_disk(
+                self.state.current_thread_id, resolved_model
+            )
+
         sticky_packs = self.state.get_sticky_tool_packs()
         tool_names = self.current_persona.get("tools", ["memory_query", "web_search", "eval_math", "music_control", "music_library"])
-        if registry.provider_for(resolved_model) in ("llama_server", "koboldcpp") and tool_names:
-            # Pin full invariant toolset on local KoboldCpp so Token 0 never mutates across turns
-            from tools.tool_registry import CANONICAL_PACK_ORDER
-            fresh_packs = []
-            active_packs = list(CANONICAL_PACK_ORDER)
-            active_tool_names = [
-                t for t in tool_registry.get_tools_for_packs(active_packs, tool_names)
-                if t != "search_tools"
-            ]
-        else:
-            fresh_packs = tool_registry.resolve_active_tool_packs(
-                user_message, routing_result.prompt_type, tool_names,
-                sticky_packs=[], has_active_doc=has_active_doc
-            )
-            active_packs = tool_registry.resolve_active_tool_packs(
-                user_message, routing_result.prompt_type, tool_names,
-                sticky_packs=sticky_packs, has_active_doc=has_active_doc
-            )
-            active_tool_names = tool_registry.get_tools_for_packs(active_packs, tool_names)
+        fresh_packs, active_packs, active_tool_names = self._resolve_turn_tools(
+            resolved_model,
+            user_message,
+            routing_result.prompt_type,
+            tool_names,
+            sticky_packs,
+            has_active_doc,
+        )
         tools = tool_registry.get_schemas(active_tool_names) if active_tool_names else None
         schema_tokens = tool_registry.estimate_schemas_tokens(tools, self.state.memory.count_tokens)
 
@@ -353,6 +414,7 @@ class ContextEngine:
             turn_tools_requested = 0
             turn_tools_executed = 0
             turn_tool_names: list[str] = []
+            sync_visible_parts: list[str] = []
 
             while (iteration < MAX_TOOL_ITERATIONS or force_text_only) and loop_count < max_loops:
                 loop_count += 1
@@ -375,6 +437,12 @@ class ContextEngine:
                     raw_response = self.transport.call_sync(resolved_model, current_messages, thinking=thinking, tools=active_tools)
 
                     if isinstance(raw_response, dict) and "tool_calls" in raw_response and not force_text_only and iteration < MAX_TOOL_ITERATIONS:
+                        iter_raw_text = str(raw_response.get("content") or "")
+                        if iter_raw_text.strip():
+                            iter_vis, _ = StreamProcessor._extract_scratchpad(self.state, iter_raw_text)
+                            iter_vis = tool_registry.strip_gemma_tool_calls(iter_vis).strip()
+                            if iter_vis:
+                                sync_visible_parts.append(iter_vis)
                         tool_calls = raw_response["tool_calls"]
                         valid_tool_calls = []
                         for i, tc in enumerate(tool_calls):
@@ -622,6 +690,12 @@ class ContextEngine:
 
                     user_visible_response, internal_note_content = StreamProcessor._extract_scratchpad(self.state, raw_response)
                     user_visible_response = tool_registry.strip_gemma_tool_calls(user_visible_response)
+                    combined_sync_visible = StreamProcessor._combine_visible_response(
+                        "\n\n".join(sync_visible_parts),
+                        user_visible_response,
+                    )
+                    if not combined_sync_visible.strip() and str(raw_response).strip():
+                        combined_sync_visible = "[Response ended before generating visible output (output token limit reached).]"
                     thread_name = StreamProcessor._extract_thread_title(raw_response)
                     if thread_name:
                         allow_rename = (
@@ -633,7 +707,7 @@ class ContextEngine:
                             self.rename_thread(self.current_thread_id, thread_name)
                         else:
                             thread_name = None
-                    self.save_interaction(original_user_msg, user_visible_response, internal_note_content, attachments=images)
+                    self.save_interaction(original_user_msg, combined_sync_visible, internal_note_content, attachments=images)
 
                     out_toks = dispatch_manager.count_tokens(str(raw_response), resolved_model)
                     dispatch_manager.record_usage(resolved_model, prompt_tokens_est + out_toks)
@@ -643,7 +717,7 @@ class ContextEngine:
                     )
                     ContextEngine._log_tool_turn_summary(turn_tools_requested, turn_tools_executed, turn_tool_names)
 
-                    return user_visible_response, {
+                    return combined_sync_visible, {
                         "latency": round(time.time() - start_time, 2),
                         "thread_name": thread_name,
                         "model_id": resolved_model,
@@ -744,40 +818,30 @@ class ContextEngine:
                 if pins.get("pinned_doc_hash"):
                     has_active_doc = True
 
+        # Pre-hydrate disk rcache BEFORE tool pack resolution & PromptBuilder so warm-rcache
+        # pack preservation, LTM deduplication, and deferred summary watermarks work seamlessly.
+        is_initial_local = registry.provider_for(resolved_model) in ("llama_server", "koboldcpp")
+        if is_initial_local and hasattr(self.state, "hydrate_recurrent_prefix_cache_from_disk"):
+            self.state.hydrate_recurrent_prefix_cache_from_disk(
+                self.state.current_thread_id, resolved_model
+            )
+
         sticky_packs = self.state.get_sticky_tool_packs()
         tool_names = self.current_persona.get("tools", ["memory_query", "web_search", "eval_math", "music_control", "music_library"])
-        if registry.provider_for(resolved_model) in ("llama_server", "koboldcpp") and tool_names:
-            # Pin full invariant toolset on local KoboldCpp so Token 0 never mutates across turns
-            from tools.tool_registry import CANONICAL_PACK_ORDER
-            fresh_packs = []
-            active_packs = list(CANONICAL_PACK_ORDER)
-            active_tool_names = [
-                t for t in tool_registry.get_tools_for_packs(active_packs, tool_names)
-                if t != "search_tools"
-            ]
-        else:
-            fresh_packs = tool_registry.resolve_active_tool_packs(
-                user_message, routing_result.prompt_type, tool_names,
-                sticky_packs=[], has_active_doc=has_active_doc
-            )
-            active_packs = tool_registry.resolve_active_tool_packs(
-                user_message, routing_result.prompt_type, tool_names,
-                sticky_packs=sticky_packs, has_active_doc=has_active_doc
-            )
-            active_tool_names = tool_registry.get_tools_for_packs(active_packs, tool_names)
+        fresh_packs, active_packs, active_tool_names = self._resolve_turn_tools(
+            resolved_model,
+            user_message,
+            routing_result.prompt_type,
+            tool_names,
+            sticky_packs,
+            has_active_doc,
+        )
         tools = tool_registry.get_schemas(active_tool_names) if active_tool_names else None
         schema_tokens = tool_registry.estimate_schemas_tokens(tools, self.state.memory.count_tokens)
         print(f"⏱️ [context_engine.py] tools fetched at: {time.perf_counter() - t_ctx_start:.3f}s (packs={active_packs}, tools={active_tool_names}, schema_tokens={schema_tokens})")
 
-        # Pre-hydrate disk rcache before PromptBuilder so warm-rcache deduplication &
-        # deferred summary watermarks work seamlessly after thread switches or restarts.
-        if (
-            registry.provider_for(resolved_model) in ("llama_server", "koboldcpp")
-            and hasattr(self.state, "hydrate_recurrent_prefix_cache_from_disk")
-        ):
-            self.state.hydrate_recurrent_prefix_cache_from_disk(
-                self.state.current_thread_id, resolved_model
-            )
+        # Mark local turn in flight so background summariser never mutates rolling_summary mid-turn
+        setattr(self.state, "_local_turn_in_flight", (is_initial_local, self.state.current_thread_id))
 
         # --- Build prompt ---
         messages, original_user_msg = await asyncio.to_thread(
@@ -856,6 +920,27 @@ class ContextEngine:
         executed_ledger: dict[tuple[str, str], dict] = {}
         yielded_any_chunk = False
         loop = asyncio.get_running_loop()
+        turn_visible_parts: list[str] = []
+        turn_saved = False
+
+        def _joined_turn_visible(extra: str = "") -> str:
+            parts = [p.strip() for p in turn_visible_parts if isinstance(p, str) and p.strip()]
+            if extra and extra.strip():
+                parts.append(extra.strip())
+            return "\n\n".join(parts)
+
+        def _persist_partial_turn(reason: str, extra: str = "") -> None:
+            nonlocal turn_saved
+            if turn_saved:
+                return
+            combined = _joined_turn_visible(extra)
+            if combined.strip():
+                try:
+                    self.save_interaction(original_user_msg, combined, None, attachments=images)
+                    turn_saved = True
+                    print(f"💾 [context_engine] Persisted partial visible response ({len(combined)} chars) on {reason}.")
+                except Exception as save_err:
+                    print(f"⚠️ [context_engine] Failed to persist partial response on {reason}: {save_err}")
 
         for try_idx, try_model in enumerate(models_to_try):
             resolved_model = try_model
@@ -866,6 +951,7 @@ class ContextEngine:
                 if yielded_any_chunk:
                     yield {"type": "reset"}
                     yielded_any_chunk = False
+                    turn_visible_parts.clear()
                 yield {
                     "type": "model_selected",
                     "model_id": resolved_model,
@@ -878,6 +964,7 @@ class ContextEngine:
             has_error = False
             is_kobold = registry.provider_for(resolved_model) in ("llama_server", "koboldcpp")
             model_cfg = registry.get(resolved_model)
+            is_dynamic_local_tools = bool(is_kobold and model_cfg.get("dynamic_tool_packs", False))
             # Enable immutable prefix caching for ALL local KoboldCpp models (Gemma 4 + Bonsai)
             # so prior user turns never shrink when RAG/scratchpad changes, and toggling Think
             # or running multi-step tool calls never invalidates the prefix.
@@ -976,6 +1063,20 @@ class ContextEngine:
                         if prospective_toks < rollover_limit:
                             current_messages = candidate_messages
                             active_payload_toks = prospective_toks
+                            try:
+                                import qwen4_profile
+                                if (
+                                    qwen4_profile.is_qwen4_model(resolved_model, model_cfg)
+                                    and rcache.get("thinking") is not None
+                                    and bool(rcache.get("thinking")) != bool(thinking)
+                                ):
+                                    print(
+                                        f"⚠️ [qwen4] Think toggled ({bool(rcache.get('thinking'))}→{bool(thinking)}) "
+                                        f"on warm prefix (~{prospective_toks} tok); Qwen 4's native template mutates "
+                                        "'Reasoning effort' at Token 0, triggering a full re-prefill."
+                                    )
+                            except Exception:
+                                pass
                         else:
                             print(
                                 f"🔄 [rcache] Rolling over context for {resolved_model} "
@@ -1010,6 +1111,7 @@ class ContextEngine:
             turn_tools_requested = 0
             turn_tools_executed = 0
             turn_tool_names: list[str] = []
+            sync_visible_parts: list[str] = []
             sent_tools_in_turn = False
             added_limit_nudge = False
 
@@ -1037,7 +1139,8 @@ class ContextEngine:
                 async for chunk in StreamProcessor.process_stream(
                     self.state, self.transport, original_user_msg, current_messages, resolved_model,
                     thinking, start_time, tools=active_tools, attachments=images,
-                    allow_tool_parsing=allow_tool_parsing, schema_tokens=(schema_tokens if active_tools else 0)
+                    allow_tool_parsing=allow_tool_parsing, schema_tokens=(schema_tokens if active_tools else 0),
+                    prior_visible_text=_joined_turn_visible(),
                 ):
                     if isinstance(chunk, dict):
                         c_type = chunk.get("type")
@@ -1045,6 +1148,9 @@ class ContextEngine:
                         if c_type == "error":
                             has_error = True
                             last_error = chunk.get("error", "Unknown error")
+                            partial_vis = chunk.pop("_partial_visible", None)
+                            if isinstance(partial_vis, str) and partial_vis.strip():
+                                turn_visible_parts.append(partial_vis.strip())
                             print(f"⚠️ Model {resolved_model} stream failed: {last_error}")
                             break
 
@@ -1060,6 +1166,9 @@ class ContextEngine:
 
                         if c_type == "done":
                             raw_final_resp = chunk.pop("_raw_response", None)
+                            iter_visible_resp = chunk.pop("_visible_response", None)
+                            if chunk.pop("_saved", False):
+                                turn_saved = True
                             if not chunk.get("has_tool_calls"):
                                 if is_recurrent_kobold and isinstance(raw_final_resp, str) and current_messages:
                                     r_matches = re.findall(
@@ -1167,6 +1276,13 @@ class ContextEngine:
                                 ContextEngine._log_tool_turn_summary(turn_tools_requested, turn_tools_executed, turn_tool_names)
                                 return
                             else:
+                                vis_part = (
+                                    iter_visible_resp.strip()
+                                    if isinstance(iter_visible_resp, str) and iter_visible_resp.strip()
+                                    else assistant_content.strip()
+                                )
+                                if vis_part:
+                                    turn_visible_parts.append(vis_part)
                                 if isinstance(raw_final_resp, str) and raw_final_resp:
                                     assistant_content = raw_final_resp
                                 break
@@ -1392,8 +1508,10 @@ class ContextEngine:
                         ))
                     except asyncio.CancelledError:
                         tool_request_cancel()
+                        _persist_partial_turn("cancel_safe_tool")
                         raise
                     if tool_is_cancelled():
+                        _persist_partial_turn("cancel_safe_tool")
                         return
                     for item, res in zip(safe_batch, safe_results):
                         item["result"] = res
@@ -1406,6 +1524,7 @@ class ContextEngine:
                 any_destructive_ran = False
                 for item in destructive_batch:
                     if tool_is_cancelled():
+                        _persist_partial_turn("cancel_destructive_tool")
                         return
                     from tools.safety_gate import create_pending_confirmation, wait_for_confirmation
                     conf = create_pending_confirmation(item["resolved_name"], item["clean_args"])
@@ -1420,8 +1539,10 @@ class ContextEngine:
                         decision = await wait_for_confirmation(conf["task_id"])
                     except asyncio.CancelledError:
                         tool_request_cancel()
+                        _persist_partial_turn("cancel_confirm_wait")
                         raise
                     if tool_is_cancelled():
+                        _persist_partial_turn("cancel_confirm_wait")
                         return
                     if decision != "approve":
                         print(f"🔧 [Tool] '{item['resolved_name']}' {decision} (not executed)")
@@ -1440,8 +1561,10 @@ class ContextEngine:
                             )
                         except asyncio.CancelledError:
                             tool_request_cancel()
+                            _persist_partial_turn("cancel_destructive_exec")
                             raise
                         if tool_is_cancelled():
+                            _persist_partial_turn("cancel_destructive_exec")
                             return
                         res_obj = item["result"]
                         res_failed = isinstance(res_obj, dict) and (
@@ -1501,9 +1624,11 @@ class ContextEngine:
                                     merged.add("fs_read")
                                 active_packs = [p for p in CANONICAL_PACK_ORDER if p in merged]
                                 fresh_packs = list(dict.fromkeys(list(fresh_packs) + discovered))
-                                if not is_kobold:
+                                if (not is_kobold) or is_dynamic_local_tools:
                                     active_tool_names = tool_registry.get_tools_for_packs(active_packs, tool_names)
                                     tools = tool_registry.get_schemas(active_tool_names) if active_tool_names else tools
+                                    current_tools_sig = tuple(active_tool_names)
+                                    schema_tokens = tool_registry.estimate_schemas_tokens(tools, self.state.memory.count_tokens)
 
                         if isinstance(result, dict) and "image_base64" in result:
                             new_images.append((result.get("path", ""), result["image_base64"]))
@@ -1586,6 +1711,7 @@ class ContextEngine:
             if not has_error:
                 break
                             
+        _persist_partial_turn("stream_error")
         self.state.record_turn_tool_activity(
             active_packs, executed_any_tool, freshly_activated_packs=fresh_packs
         )

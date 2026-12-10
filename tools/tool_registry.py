@@ -15,22 +15,22 @@ DEFAULT_TOOL_DOMAINS = {
     "eval_math": "core",
     "music_control": "core",
     "music_library": "core",
+    "list_directory": "core",
+    "find_files": "core",
+    "read_file": "core",
+    "inspect_file_metadata": "core",
+    "write_file": "core",
+    "patch_file": "core",
+    "move_file": "core",
+    "copy_file": "core",
+    "delete_file": "core",
+    "create_directory": "core",
+    "batch_move_or_copy": "core",
+    "batch_delete_files": "core",
     "fetch_url": "web",
     "list_library_documents": "doc_rag",
     "search_document": "doc_rag",
-    "list_directory": "fs_read",
-    "find_files": "fs_read",
-    "read_file": "fs_read",
-    "inspect_file_metadata": "fs_read",
     "grep_files": "grep",
-    "write_file": "fs_write",
-    "patch_file": "fs_write",
-    "move_file": "fs_write",
-    "copy_file": "fs_write",
-    "delete_file": "fs_write",
-    "create_directory": "fs_write",
-    "batch_move_or_copy": "fs_write",
-    "batch_delete_files": "fs_write",
     "run_shell": "shell",
 }
 
@@ -366,13 +366,13 @@ class ToolRegistry:
         ):
             active.add("doc_rag")
 
-        # fs_read
+        # fs_read (decoupled from general music/song/track playback queries which stay in 'core')
         fs_read_patterns = [
             r"\b(list_directory|find_files|read_file|inspect_file_metadata|plocate)\b",
-            r"\b(files?|folders?|director(?:y|ies)|partitions?|disks?|mounts?|subfolders?|music|songs?|tracks?|audios?|videos?|photos?|images?|albums?|artists?|genres?|metadata|tags?|exif|headers?|durations?)\b",
+            r"\b(files?|folders?|director(?:y|ies)|partitions?|disks?|drives?|mounts?|subfolders?|videos?|photos?|images?|metadata|tags?|exif|headers?|durations?)\b",
             r"(?:^|\s)(?:/home/|~/|\./|[a-zA-Z]:[\\/]|~[\\/]|\.[\\/]|%[a-zA-Z_]+%)",
             r"\.(?:pdf|md|txt|docx?|xlsx?|pptx?|csv|json|py|sh|ps1|bat|cmd|dart|yaml|yml|log|png|jpe?g|webp|gif|bmp|tiff?|flac|mp3|m4a|aac|ogg|opus|wav|wma|mp4|mkv|webm|avi|mov|zip|tar|gz|tgz|bz2|xz|7z|ts|js|tsx|jsx|css|html|toml|ini|cfg|conf)\b",
-            r"\b(list|show|view|find|locate|search|read|open|cat|inspect|examine)\b.*?\b(files?|dir|directory|folder|paths?|code|script|lines?|pattern|contents?|metadata|tags?|headers?|exif|music|songs?|tracks?|audios?|videos?|photos?|images?|albums?|artists?|genres?|durations?)\b",
+            r"\b(list|show|view|find|locate|search|read|open|cat|inspect|examine)\b.*?\b(files?|dir|directory|folder|paths?|code|script|lines?|pattern|contents?|metadata|tags?|headers?|exif|videos?|photos?|images?)\b",
         ]
         if any(re.search(p, msg, re.DOTALL) for p in fs_read_patterns):
             active.add("fs_read")

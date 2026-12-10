@@ -9,7 +9,7 @@ VERBATIM_WINDOW = 12
 MIN_SUMMARY_BATCH = 8
 ACTIVE_SESSION_HARD_LIMIT = 160
 SCRATCHPAD_LIMIT = 600
-STICKY_TOOL_PACK_TTL = 12
+STICKY_TOOL_PACK_TTL = 3
 MAX_ANCHORED_HISTORY = VERBATIM_WINDOW + 12  # 24 msgs (12 turns) hard ceiling if summarizer fails
 
 class StateManager:
@@ -296,6 +296,11 @@ class StateManager:
             if new_thread_id == self.current_thread_id: return
             
             if self.current_thread_id:
+                try:
+                    import llama_server_manager
+                    llama_server_manager.flush_dirty_slot(thread_id=self.current_thread_id, sync=True)
+                except Exception:
+                    pass
                 self.freeze_thread(self.current_thread_id)
                 
             self.thaw_thread(new_thread_id)

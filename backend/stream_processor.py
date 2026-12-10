@@ -35,7 +35,11 @@ _META_BLOCK_TAGS = (
     "doc_description",
 )
 _META_OPEN_RE = re.compile(
-    r"<(" + "|".join(_META_BLOCK_TAGS) + r")>",
+    r"[<\[](" + "|".join(_META_BLOCK_TAGS) + r")[>\]]",
+    re.IGNORECASE,
+)
+_MALFORMED_THREAD_TITLE_RE = re.compile(
+    r"[<\[]\s*thread_title\s*[>\]]\s*([^\r\n<\[\]]*?)(?:[<\[]/\s*thread_title\s*[>\]]|\]|$)",
     re.IGNORECASE,
 )
 _TOOL_STATIC_TAGS = (
@@ -170,7 +174,7 @@ class StreamProcessor:
         best_kind = ""
         best_tag: str | None = None
 
-        if "<" in masked[start:]:
+        if "<" in masked[start:] or "[" in masked[start:]:
             for m in _META_OPEN_RE.finditer(masked, start):
                 idx = m.start()
                 prev_ch = masked[idx - 1] if idx > 0 else ""
@@ -180,15 +184,16 @@ class StreamProcessor:
                     best_tag = m.group(1).lower()
                     break
 
-            for m in _TOOL_STATIC_TAG_RE.finditer(masked, start):
-                idx = m.start()
-                prev_ch = masked[idx - 1] if idx > 0 else ""
-                if prev_ch not in ("`", '"', "'"):
-                    if best_idx == -1 or idx < best_idx:
-                        best_idx = idx
-                        best_kind = "tool"
-                        best_tag = None
-                    break
+            if "<" in masked[start:]:
+                for m in _TOOL_STATIC_TAG_RE.finditer(masked, start):
+                    idx = m.start()
+                    prev_ch = masked[idx - 1] if idx > 0 else ""
+                    if prev_ch not in ("`", '"', "'"):
+                        if best_idx == -1 or idx < best_idx:
+                            best_idx = idx
+                            best_kind = "tool"
+                            best_tag = None
+                        break
 
         if ":" in masked[start:] and "{" in masked[start:]:
             try:
@@ -253,8 +258,8 @@ class StreamProcessor:
                 hit_tool = True
                 break
 
-            # kind == "meta": wait for matching </tag_name> and skip past it
-            close_re = re.compile(rf"</{re.escape(tag_name or '')}>", re.IGNORECASE)
+            # kind == "meta": wait for matching </tag_name> or [/tag_name] (or malformed `[thread_title>...]`)
+            close_re = re.compile(rf"[<\[]/{re.escape(tag_name or '')}[>\]]", re.IGNORECASE)
             close_m = close_re.search(raw_response, cursor)
             if close_m:
                 cursor = close_m.end()
@@ -262,6 +267,19 @@ class StreamProcessor:
                 while cursor < len(raw_response) and raw_response[cursor] in ("\r", "\n"):
                     cursor += 1
                 continue
+            # Handle single-line malformed bracket tags like `[thread_title>Some title]`
+            if tag_name in ("thread_title", "thread_naming"):
+                open_end = raw_response.find(">", cursor)
+                alt_end = raw_response.find("]", cursor)
+                header_end = min(x for x in (open_end, alt_end) if x != -1) if (open_end != -1 or alt_end != -1) else -1
+                if header_end != -1:
+                    line_end = raw_response.find("\n", header_end + 1)
+                    bracket_close = raw_response.find("]", header_end + 1)
+                    if bracket_close != -1 and (line_end == -1 or bracket_close < line_end):
+                        cursor = bracket_close + 1
+                        while cursor < len(raw_response) and raw_response[cursor] in ("\r", "\n"):
+                            cursor += 1
+                        continue
             # Metadata tag is still streaming (unclosed): hold cursor until closing tag arrives
             break
 
@@ -285,8 +303,9 @@ class StreamProcessor:
             
         user_visible_response = re.sub(r"<(?:internal_)?scratchpad>.*?</(?:internal_)?scratchpad>", "", cleaned, flags=re.DOTALL | re.IGNORECASE).strip()
 
-        user_visible_response = re.sub(r"<thread_title>.*?</thread_title>", "", user_visible_response, flags=re.DOTALL | re.IGNORECASE).strip()
-        user_visible_response = re.sub(r"<thread_naming>.*?</thread_naming>", "", user_visible_response, flags=re.DOTALL | re.IGNORECASE).strip()
+        user_visible_response = re.sub(r"[<\[]thread_title[>\]].*?[<\[]/thread_title[>\]]", "", user_visible_response, flags=re.DOTALL | re.IGNORECASE).strip()
+        user_visible_response = re.sub(r"[<\[]\s*thread_title\s*[>\]][^\r\n]*", "", user_visible_response, flags=re.IGNORECASE).strip()
+        user_visible_response = re.sub(r"[<\[]thread_naming[>\]].*?[<\[]/thread_naming[>\]]", "", user_visible_response, flags=re.DOTALL | re.IGNORECASE).strip()
         user_visible_response = re.sub(r"<doc_description>.*?</doc_description>", "", user_visible_response, flags=re.DOTALL | re.IGNORECASE).strip()
         user_visible_response = re.sub(r"^\[\d{4}-\d{2}-\d{2}T[^\]]+\]\s*(?:(?:ASSISTANT|AI|MODEL|OSIA|USER):)?\s*", "", user_visible_response, flags=re.IGNORECASE).strip()
         user_visible_response = re.sub(r"^(?:ASSISTANT|OSIA|MODEL):\s*", "", user_visible_response, flags=re.IGNORECASE).strip()
@@ -302,9 +321,11 @@ class StreamProcessor:
 
     @staticmethod
     def _extract_thread_title(raw_response):
-        match = re.search(r"<thread_title>(.*?)</thread_title>", raw_response, re.DOTALL | re.IGNORECASE)
+        match = re.search(r"[<\[]thread_title[>\]](.*?)[<\[]/thread_title[>\]]", raw_response, re.DOTALL | re.IGNORECASE)
+        if not match:
+            match = _MALFORMED_THREAD_TITLE_RE.search(raw_response)
         if match:
-            title = match.group(1).strip().strip('"\'“”‘’')
+            title = match.group(1).strip().strip('"\'“”‘’[]<>')
             if len(title) > 60: title = title[:57] + "..."
             if title: return title
         return None
@@ -318,7 +339,29 @@ class StreamProcessor:
         return descriptions
 
     @staticmethod
-    async def process_stream(state, transport, user_message, messages, model_id, thinking, start_time, tools=None, attachments=None, allow_tool_parsing: bool = True, schema_tokens: int = 0):
+    def _combine_visible_response(prior_visible_text: str, current_visible_text: str) -> str:
+        """Join visible prose emitted across earlier tool iterations with the current iteration."""
+        prior = (prior_visible_text or "").strip()
+        cur = (current_visible_text or "").strip()
+        if prior and cur:
+            return f"{prior}\n\n{cur}"
+        return cur or prior
+
+    @staticmethod
+    async def process_stream(
+        state,
+        transport,
+        user_message,
+        messages,
+        model_id,
+        thinking,
+        start_time,
+        tools=None,
+        attachments=None,
+        allow_tool_parsing: bool = True,
+        schema_tokens: int = 0,
+        prior_visible_text: str = "",
+    ):
         import time
         t_sp_start = time.perf_counter()
         target_thread_id = state.current_thread_id
@@ -428,8 +471,8 @@ class StreamProcessor:
             if final_hidden_idx != -1 and not parsed_calls and not has_tool_calls:
                 # Check if hidden tag was a broken/unclosed tool tag rather than scratchpad / thread_title / doc_description
                 meta_patterns = [
-                    r"<internal_scratchpad>", r"<scratchpad>",
-                    r"<thread_title>", r"<thread_naming>",
+                    r"[<\[]internal_scratchpad[>\]]", r"[<\[]scratchpad[>\]]",
+                    r"[<\[]thread_title[>\]]", r"[<\[]thread_naming[>\]]",
                     r"<doc_description>"
                 ]
                 meta_match = re.search("|".join(meta_patterns), raw_response[yielded_length:], re.IGNORECASE)
@@ -468,9 +511,23 @@ class StreamProcessor:
                 user_visible_response = tool_registry.strip_gemma_tool_calls(user_visible_response)
 
             if not has_tool_calls:
+                combined_visible = StreamProcessor._combine_visible_response(
+                    prior_visible_text, user_visible_response
+                )
                 if not emitted_visible and user_visible_response.strip():
                     yield {"type": "chunk", "content": user_visible_response}
-                state.save_interaction(user_message, user_visible_response, internal_note_content, attachments=attachments)
+                elif not combined_visible.strip() and raw_response.strip():
+                    # Model hit max_tokens / EOS inside thinking or hidden tags without emitting visible prose
+                    fallback_note = "[Response ended before generating visible output (output token limit reached).]"
+                    combined_visible = fallback_note
+                    user_visible_response = fallback_note
+                    yield {"type": "chunk", "content": fallback_note}
+                state.save_interaction(
+                    user_message,
+                    combined_visible if combined_visible.strip() else user_visible_response,
+                    internal_note_content,
+                    attachments=attachments,
+                )
                 interaction_saved = True
 
             out_tokens = 0
@@ -514,23 +571,35 @@ class StreamProcessor:
                 "output_tokens": out_tokens,
                 "total_tokens": prompt_toks + out_tokens,
                 "_raw_response": raw_response,
+                "_visible_response": user_visible_response,
+                "_saved": interaction_saved,
             }
 
         except asyncio.CancelledError:
-            if raw_response.strip() and not interaction_saved and not stream_completed and not has_tool_calls:
-                print("⚠️ Stream interrupted! Saving partial response...")
+            if not interaction_saved and not stream_completed:
                 user_visible_response, internal_note_content = StreamProcessor._extract_scratchpad(state, raw_response)
-                thread_name = StreamProcessor._extract_thread_title(raw_response)
-                if thread_name:
-                    allow_rename = (
-                        state.should_auto_rename_thread(target_thread_id)
-                        if hasattr(state, "should_auto_rename_thread")
-                        else True
-                    )
-                    if allow_rename:
-                        state.rename_thread(target_thread_id, thread_name)
-                state.save_interaction(user_message, user_visible_response, internal_note_content, attachments=attachments)
-                interaction_saved = True
+                combined_visible = StreamProcessor._combine_visible_response(
+                    prior_visible_text, user_visible_response
+                )
+                if combined_visible.strip():
+                    print("⚠️ Stream interrupted! Saving partial response...")
+                    thread_name = StreamProcessor._extract_thread_title(raw_response)
+                    if thread_name:
+                        allow_rename = (
+                            state.should_auto_rename_thread(target_thread_id)
+                            if hasattr(state, "should_auto_rename_thread")
+                            else True
+                        )
+                        if allow_rename:
+                            state.rename_thread(target_thread_id, thread_name)
+                    state.save_interaction(user_message, combined_visible, internal_note_content, attachments=attachments)
+                    interaction_saved = True
             raise
         except Exception as e:
-            yield {"type": "error", "error": str(e)}
+            partial_visible = ""
+            if raw_response.strip():
+                try:
+                    partial_visible, _ = StreamProcessor._extract_scratchpad(state, raw_response)
+                except Exception:
+                    partial_visible = ""
+            yield {"type": "error", "error": str(e), "_partial_visible": partial_visible}

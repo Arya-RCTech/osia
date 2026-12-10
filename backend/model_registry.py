@@ -257,10 +257,11 @@ class ModelRegistry:
             "is_default": True,
         }]
 
-        # Explicit ordering: gemma-4-12b-qat, Ternary-Bonsai-2.5, Gemini 3.8 Flash, Qwen local, Gemma, Qwen cloud, Nvidia
+        # Explicit ordering: gemma-4-12b-qat, Ternary-Bonsai-2.5, Qwen4-35B-A3B, Gemini 3.8 Flash, Qwen local, Gemma, Qwen cloud, Nvidia
         ordered_ids = [
             "gemma-4-12b-qat",
             "Ternary-Bonsai-2.5",
+            "Qwen4-35B-A3B",
             "Qwen3.5-9B",
             "gemini-3.8-flash",
             "Qwen3.8-27B-IQ3",

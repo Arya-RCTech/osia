@@ -49,6 +49,12 @@ def apply_thinking_config_koboldcpp(model_id: str, kwargs: dict, thinking: bool)
     """
     supports_thinking = registry.supports_thinking(model_id)
     cfg = registry.get(model_id) or {}
+
+    import qwen4_profile
+    if qwen4_profile.is_qwen4_model(model_id, cfg):
+        qwen4_profile.apply_qwen4_sampling_config(kwargs, cfg, thinking=thinking and supports_thinking)
+        return
+
     is_qwen = "qwen" in model_id.lower() or "bonsai" in model_id.lower()
 
     if "extra_body" not in kwargs:
