@@ -275,12 +275,16 @@ class VLCClient:
         len_raw = res[4] if len(res) > 4 else ""
 
         state = "stopped"
-        if re.search(r"\bstate\s+playing\b", status_raw, re.I):
+        if re.search(r"type\s+['\"]?pause['\"]?\s+to\s+continue", status_raw, re.I):
+            state = "paused"
+        elif re.search(r"\bstate\s+playing\b", status_raw, re.I):
             state = "playing"
         elif re.search(r"\bstate\s+paused\b", status_raw, re.I):
             state = "paused"
         elif re.search(r"\bstate\s+stopped\b", status_raw, re.I):
             state = "stopped"
+        elif re.search(r"\bpause\s+state:\s*\d+\b", status_raw, re.I):
+            state = "paused"
         else:
             # VLC oldrc / Windows rc emits numeric VLC input_state_e:
             # 1=opening, 2=buffering, 3=playing, 4=paused, 0/5=stopped/ended
@@ -408,19 +412,30 @@ class VLCClient:
             return {"ok": False, "error": "VLC is not running."}
         if st.get("state") == "playing":
             return {"ok": True, "player": "vlc", "state": "playing", "title": st.get("title")}
-        self.send_command("play")
+        if st.get("state") == "paused":
+            # VLC oldrc ignores 'play' while paused ("Type 'pause' to continue.");
+            # 'pause' toggles paused -> playing in both oldrc and Lua rc.
+            self.send_command("pause")
+        else:
+            out = self.send_command("play")
+            if re.search(r"type\s+['\"]?pause['\"]?\s+to\s+continue", out, re.I):
+                self.send_command("pause")
         return {"ok": True, "player": "vlc", "state": "playing", "title": st.get("title")}
 
     def stop(self) -> Dict[str, Any]:
         if not self.is_running():
             return {"ok": False, "error": "VLC is not running."}
-        self.send_command("stop")
+        out = self.send_command("stop")
+        if re.search(r"type\s+['\"]?pause['\"]?\s+to\s+continue", out, re.I):
+            self.send_commands(["pause", "stop"])
         return {"ok": True, "player": "vlc", "state": "stopped"}
 
     def next_track(self) -> Dict[str, Any]:
         if not self.is_running():
             return {"ok": False, "error": "VLC is not running."}
-        self.send_command("next")
+        out = self.send_command("next")
+        if re.search(r"type\s+['\"]?pause['\"]?\s+to\s+continue", out, re.I):
+            self.send_commands(["pause", "next"])
         time.sleep(0.1)
         st = self.get_status()
         return {"ok": True, "player": "vlc", "state": st.get("state"), "title": st.get("title")}
@@ -428,7 +443,9 @@ class VLCClient:
     def prev_track(self) -> Dict[str, Any]:
         if not self.is_running():
             return {"ok": False, "error": "VLC is not running."}
-        self.send_command("prev")
+        out = self.send_command("prev")
+        if re.search(r"type\s+['\"]?pause['\"]?\s+to\s+continue", out, re.I):
+            self.send_commands(["pause", "prev"])
         time.sleep(0.1)
         st = self.get_status()
         return {"ok": True, "player": "vlc", "state": st.get("state"), "title": st.get("title")}

@@ -5,6 +5,7 @@ import 'package:provider/provider.dart';
 import '../../providers/chat_provider.dart';
 import '../../models/chat_message.dart';
 import '../../theme/osia_theme.dart';
+import '../organizer_screen.dart';
 import '../settings_screen.dart';
 import 'hardware_monitor_card.dart';
 
@@ -214,6 +215,19 @@ class _ThreadSidebarState extends State<ThreadSidebar> {
               children: [
                 Text('${provider.threads.length} chats', style: const TextStyle(color: OsiaColors.textMuted, fontSize: 11)),
                 const Spacer(),
+                IconButton(
+                  icon: const Icon(Icons.photo_library_outlined, size: 17),
+                  color: OsiaColors.textMuted,
+                  tooltip: 'Image Organizer',
+                  visualDensity: VisualDensity.compact,
+                  splashRadius: 16,
+                  onPressed: () {
+                    if (widget.overlay) widget.onClose();
+                    Navigator.of(context).push(
+                      MaterialPageRoute<void>(builder: (_) => const OrganizerScreen()),
+                    );
+                  },
+                ),
                 IconButton(
                   icon: const Icon(Icons.settings_outlined, size: 17),
                   color: OsiaColors.textMuted,

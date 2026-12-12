@@ -39,7 +39,12 @@ class StagedAttachment {
 class ChatProvider extends ChangeNotifier {
   final ApiService _api;
 
-  ChatProvider({ApiService? api}) : _api = api ?? ApiService();
+  /// Invoked when the backend emits an `organizer_handoff` SSE chunk
+  /// (natural-language Image Organizer request → pre-filled OrganizerScreen).
+  final void Function(Map<String, dynamic> config)? onOrganizerHandoff;
+
+  ChatProvider({ApiService? api, this.onOrganizerHandoff})
+      : _api = api ?? ApiService();
 
   // ── State ──────────────────────────────────────────────────────────────
 
@@ -715,6 +720,13 @@ bool _isGenerating = false;
           aiMessage.content = '';
           aiMessage.thinkContent = null;
           _notifyThrottled();
+        } else if (chunk['type'] == 'organizer_handoff') {
+          // NL organizer request parsed by the backend — hand off to the
+          // OrganizerScreen pre-populated with the extracted config.
+          final config = chunk['config'];
+          if (config is Map<String, dynamic> && onOrganizerHandoff != null) {
+            onOrganizerHandoff!(config);
+          }
         } else if (chunk['type'] == 'tool_call') {
           // A tool call ends any open thought block, so the post-tool answer isn't swallowed by it.
           if (_splitThink(rawBuffer).inThink) rawBuffer += '</think>';

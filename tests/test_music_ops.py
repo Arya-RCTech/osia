@@ -608,5 +608,70 @@ def test_list_tracks_compact_catalog_and_heuristics(tmp_path: Path) -> None:
         assert "list_tracks" in miss.get("hint", "")
 
 
+class _MockOldRCVLCServer(_MockVLCRCServer):
+    """Simulates real Linux VLC 3.x oldrc quirks while paused:
+    - `status` replies "Type 'pause' to continue."
+    - `is_playing` still replies "1"
+    - `play` / `stop` / `next` / `prev` are ignored with "Type 'pause' to continue."
+    - `pause` toggles paused <-> playing.
+    """
+
+    def _dispatch(self, cmd: str) -> str:
+        low = cmd.lower()
+        if low == "is_playing":
+            return "1" if self.state in ("playing", "paused") else "0"
+        if self.state == "paused":
+            if low == "pause":
+                self.state = "playing"
+                return "pause: returned 0 (no error)\nstatus change: ( play state: 2 ): Play"
+            if low in ("status", "play", "stop", "next", "prev"):
+                return f"Type 'pause' to continue.\n{low}: returned 0 (no error)"
+        if low == "status" and self.state == "playing":
+            return (
+                f"status change: ( new input: {self.current_uri} )\n"
+                f"status change: ( audio volume: {self.volume} )\n"
+                "status change: ( play state: 3 )\n"
+                "status: returned 0 (no error)"
+            )
+        return super()._dispatch(cmd)
+
+
+def test_vlc_oldrc_paused_status_and_resume(tmp_path: Path) -> None:
+    srv = _MockOldRCVLCServer()
+    try:
+        client = VLCClient(host="127.0.0.1", port=srv.port)
+        song = tmp_path / "Bawra Mann.wav"
+        _write_dummy_wav(song)
+
+        assert client.play_tracks([str(song)], clear_queue=True)["ok"] is True
+        assert client.get_status()["state"] == "playing"
+
+        # Pause and verify get_status() detects paused even though is_playing == 1
+        assert client.pause()["state"] == "paused"
+        assert srv.state == "paused"
+        assert client.get_status()["state"] == "paused"
+
+        # Second pause must stay paused (idempotent)
+        p2 = client.pause()
+        assert p2["state"] == "paused"
+        assert srv.state == "paused"
+
+        # Resume must send 'pause' (not 'play') so VLC oldrc actually unpauses
+        r = client.resume()
+        assert r["ok"] is True
+        assert r["state"] == "playing"
+        assert srv.state == "playing"
+        assert client.get_status()["state"] == "playing"
+
+        # Stop from paused must unpause + stop cleanly
+        assert client.pause()["state"] == "paused"
+        assert srv.state == "paused"
+        assert client.stop()["state"] == "stopped"
+        assert srv.state == "stopped"
+    finally:
+        srv.close()
+
+
+
 
 

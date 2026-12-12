@@ -48,22 +48,18 @@ _SLOT_IDLE_TIMERS: dict[int, threading.Timer] = {}
 _GENERATION_ACTIVE_COUNT = 0
 _GENERATION_EPOCH = 0
 
-# Cache whether a given llama-server binary supports `--load-mode` (e.g., DirectIO `dio`)
+# Cache whether a given llama-server binary supports optional CLI flags
 _LOAD_MODE_SUPPORT_CACHE: dict[str, bool] = {}
+_IMAGE_MAX_TOKENS_SUPPORT_CACHE: dict[str, bool] = {}
 
 _DEFAULT_SLOT_CACHE_MAX_GB = 5.0
 
 
-def _supports_load_mode(executable: Path) -> bool:
-    """Return True if the llama-server binary supports `--load-mode` (cached per path).
-
-    Older upstream CUDA/Vulkan llama.cpp builds may lack `--load-mode dio`.
-    Probing `--help` once prevents startup crashes on those builds while keeping
-    DirectIO enabled on ROCm and recent mainline llama.cpp builds.
-    """
+def _supports_cli_flag(executable: Path, flag: str, cache: dict[str, bool]) -> bool:
+    """Return True if the llama-server binary supports `flag` (cached per path)."""
     key = str(executable)
-    if key in _LOAD_MODE_SUPPORT_CACHE:
-        return _LOAD_MODE_SUPPORT_CACHE[key]
+    if key in cache:
+        return cache[key]
     if not executable.is_file():
         return True
     try:
@@ -77,11 +73,26 @@ def _supports_load_mode(executable: Path) -> bool:
             kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
         res = subprocess.run([str(executable), "--help"], **kwargs)
         combined = (res.stdout or "") + "\n" + (res.stderr or "")
-        supported = "--load-mode" in combined
+        supported = flag in combined
     except Exception:
         supported = False
-    _LOAD_MODE_SUPPORT_CACHE[key] = supported
+    cache[key] = supported
     return supported
+
+
+def _supports_load_mode(executable: Path) -> bool:
+    """Return True if the llama-server binary supports `--load-mode` (cached per path).
+
+    Older upstream CUDA/Vulkan llama.cpp builds may lack `--load-mode dio`.
+    Probing `--help` once prevents startup crashes on those builds while keeping
+    DirectIO enabled on ROCm and recent mainline llama.cpp builds.
+    """
+    return _supports_cli_flag(executable, "--load-mode", _LOAD_MODE_SUPPORT_CACHE)
+
+
+def _supports_image_max_tokens(executable: Path) -> bool:
+    """Return True if llama-server supports `--image-max-tokens` (cached per path)."""
+    return _supports_cli_flag(executable, "--image-max-tokens", _IMAGE_MAX_TOKENS_SUPPORT_CACHE)
 
 
 def resolve_models_dir() -> Path:
@@ -286,6 +297,9 @@ def build_llama_server_cmd(
             cmd.extend(["--mmproj", str(mmproj_path)])
             if cfg.get("mmproj_offload") is False:
                 cmd.append("--no-mmproj-offload")
+            img_max_tok = cfg.get("image_max_tokens") or cfg.get("visionmaxtokens")
+            if img_max_tok and _supports_image_max_tokens(executable):
+                cmd.extend(["--image-max-tokens", str(int(img_max_tok))])
         else:
             print(f"⚠️ [llama_server] mmproj file missing for {model_id}: {mmproj_path} — falling back to text-only mode.")
 
@@ -618,6 +632,160 @@ def resume_suspended_gpu_models(model_ids: list[str], reason: str = "exclusive G
     primary = model_ids[0]
     print(f"♻️ Auto-reloading suspended GPU model '{primary}' after {reason}...")
     start_model_async(primary)
+
+
+# ---------------------------------------------------------------------------
+# Slim Vision Profile (Image Organizer) — stateless single-shot vision calls
+# ---------------------------------------------------------------------------
+
+def start_slim_vision_server(
+    model_id: str = "gemma-4-12b-qat",
+    ctx_size: int = 4096,
+    image_max_tokens: int | None = None,
+) -> tuple[bool, list[str], int | None]:
+    """Boot a slim, stateless vision instance of a local multimodal model.
+
+    Suspends whatever GPU chat model is currently resident (flushing its dirty
+    slot and freeing VRAM), then launches llama-server with a minimal config:
+    compact context (4096+ to fit up to 1120 vision tokens + prompt + JSON),
+    q8_0 KV, Flash Attention, no SSD slot cache, no MTP draft — maximizing
+    VRAM headroom for mmproj alongside the base weights. The CPU Embedder
+    (-ngl 0) is never touched.
+
+    Returns (ok, suspended_model_ids, port).
+    """
+    cfg = registry.get(model_id)
+    if not cfg or cfg.get("provider") not in ("koboldcpp", "llama_server"):
+        return False, [], None
+    port = cfg.get("port")
+    gguf = cfg.get("gguf_filename")
+    if not port or not gguf:
+        print(f"⚠️ [slim_vision] Model {model_id} missing port or gguf_filename")
+        return False, [], None
+
+    # Single-resident GPU policy: flush + free VRAM from the active chat model.
+    suspended = suspend_gpu_models_for_task(reason="image organizer")
+
+    model_lock = _get_model_lock(model_id)
+    with model_lock:
+        if is_port_in_use(port):
+            _force_free_port(port, model_id)
+            time.sleep(0.4)
+
+        # Slim override config — stateless job, no slot cache, no MTP draft,
+        # full Gemma mmproj resolution budget (default 1120 vision tokens).
+        effective_img_tokens = int(
+            image_max_tokens
+            or cfg.get("image_max_tokens")
+            or cfg.get("visionmaxtokens")
+            or 1120
+        )
+        effective_ctx = max(ctx_size, 4096 if effective_img_tokens >= 1120 else 2048)
+        slim_cfg = dict(cfg)
+        slim_cfg.update({
+            "max_context_tokens": effective_ctx,
+            "image_max_tokens": effective_img_tokens,
+            "quantkv": "q8_0",
+            "flashattention": True,
+            "slot_cache": False,
+            "mtp_filename": None,
+            "usemtp": False,
+            "load_mode": "dio",
+        })
+        slim_cfg.pop("draft_max", None)
+
+        models_dir = resolve_models_dir()
+        executable = resolve_llama_server_executable()
+        model_path = models_dir / gguf
+        if executable is None or not executable.exists():
+            print("⚠️ [slim_vision] llama-server executable not found")
+            return False, suspended, None
+        if not model_path.exists():
+            print(f"⚠️ [slim_vision] Model file not found: {model_path}")
+            return False, suspended, None
+
+        cmd = build_llama_server_cmd(
+            model_id=model_id,
+            executable=executable,
+            model_path=model_path,
+            models_dir=models_dir,
+            cfg=slim_cfg,
+            slot_cache_dir=None,
+        )
+        popen_kwargs: dict[str, Any] = {
+            "cwd": str(executable.parent),
+            "stdout": subprocess.PIPE,
+            "stderr": subprocess.STDOUT,
+            "text": True,
+            "bufsize": 1,
+            "errors": "replace",
+        }
+        if sys.platform == "win32":
+            popen_kwargs["creationflags"] = (
+                getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+                | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
+            )
+        print(f"🚀 [slim_vision] Starting slim vision server for {model_id} on port {port} (ctx {ctx_size}) | flags: {' '.join(cmd[1:])}")
+        proc = subprocess.Popen(cmd, **popen_kwargs)
+        _ACTIVE_PROCESSES[model_id] = proc
+        _ACTIVE_SLOT_BY_PORT.pop(port, None)
+
+        recent_lines: deque[str] = deque(maxlen=40)
+
+        def _log_reader(p: subprocess.Popen) -> None:
+            important_keywords = (
+                "rocm0:", "vulkan0:", "cuda0:", "using device",
+                "prompt eval time", "eval time =", "slot ", "kv buffer size",
+                "direct i/o", "error:", "failed", "out of memory",
+            )
+            try:
+                if p.stdout:
+                    for line in p.stdout:
+                        stripped = line.strip()
+                        if not stripped:
+                            continue
+                        recent_lines.append(stripped)
+                        low = stripped.lower()
+                        if any(k in low for k in important_keywords):
+                            if (
+                                "prompt processing, n_tokens" in low
+                                or "tg_3s" in low
+                                or "erasing old context checkpoint" in low
+                            ):
+                                continue
+                            print(f"📊 [slim_vision {model_id}] {stripped}")
+            except Exception:
+                pass
+
+        threading.Thread(target=_log_reader, args=(proc,), daemon=True).start()
+
+        start_t = time.perf_counter()
+        while time.perf_counter() - start_t < 90.0:
+            if _is_llama_server_healthy(port):
+                elapsed = time.perf_counter() - start_t
+                print(f"✅ [slim_vision] Slim vision server ready on port {port} (took {elapsed:.2f}s).")
+                return True, suspended, port
+            if proc.poll() is not None:
+                print(f"❌ [slim_vision] Slim vision server exited early with code {proc.returncode}.")
+                if recent_lines:
+                    print("   Last output:\n   " + "\n   ".join(list(recent_lines)[-10:]))
+                _ACTIVE_PROCESSES.pop(model_id, None)
+                return False, suspended, None
+            time.sleep(0.15)
+
+        print(f"❌ [slim_vision] Timeout waiting for slim vision server on port {port}.")
+        shutdown_model(model_id)
+        return False, suspended, None
+
+
+def restore_after_slim_vision(model_id: str, suspended_models: list[str]) -> None:
+    """Tear down the slim vision instance and bring the user's prior GPU model(s) back.
+
+    Slot flush is a no-op here because the slim profile disables the slot cache.
+    """
+    shutdown_model(model_id)
+    if suspended_models:
+        resume_suspended_gpu_models(suspended_models, reason="image organizer")
 
 
 # ---------------------------------------------------------------------------

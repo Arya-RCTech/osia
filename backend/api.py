@@ -146,6 +146,7 @@ class HealthResponse(BaseModel):
     session_length: int
     rolling_summary_preview: str
     active_local_models: list[str] = Field(default_factory=list)
+    organizer_running: bool = False
 
 class ModelEntry(BaseModel):
     id: str
@@ -202,7 +203,20 @@ async def lifespan(app: FastAPI):
     # Graceful cleanup
     if engine and hasattr(engine, "db") and engine.db:
         engine.db.close()
-    
+
+    # Cancel any running Image Organizer and wait for its worker to tear down
+    # the slim vision instance BEFORE killing model processes.
+    try:
+        from organizer_engine import organizer_state as _org_state
+        if _org_state.is_running:
+            print("🛑 [api.py] Cancelling Image Organizer on shutdown...")
+            _org_state.cancel_event.set()
+        _task = globals().get("_organizer_scan_task")
+        if _task is not None and not _task.done():
+            await asyncio.wait_for(_task, timeout=45)
+    except Exception as e:
+        print(f"⚠️ Error shutting down Image Organizer: {e}")
+
     # Kill any background KoboldCpp models we spun up
     try:
         import kobold_manager
@@ -297,6 +311,9 @@ async def chat(req: ChatRequest):
     computation, so it is explicitly dispatched to a worker thread via
     ``run_in_threadpool`` to keep the ASGI event loop responsive.
     """
+    from organizer_engine import organizer_state
+    if organizer_state.is_running:
+        raise HTTPException(status_code=409, detail="Image organizer scan in progress")
     eng = _require_engine()
     
     response_text, stats = await run_in_threadpool(
@@ -366,6 +383,9 @@ async def chat_stream(req: ChatRequest):
     iterate_in_threadpool needed. This prevents the deadlock where a
     sync worker held the lock forever when the client disconnected.
     """
+    from organizer_engine import organizer_state
+    if organizer_state.is_running:
+        raise HTTPException(status_code=409, detail="Image organizer scan in progress")
     eng = _require_engine()
 
     async def event_generator():
@@ -376,6 +396,18 @@ async def chat_stream(req: ChatRequest):
 
         t_api_start = time.perf_counter()
         try:
+            # Persona-gated Image Organizer handoff: ONLY triggers when the user
+            # has explicitly selected the "Image Organizer" persona. Normal
+            # personas are never intercepted by prompt heuristics.
+            from organizer_engine import is_organizer_persona, parse_organizer_request
+            if is_organizer_persona(getattr(eng, "current_persona", None)):
+                parsed = parse_organizer_request(req.message, require_intent=False)
+                if parsed.get("matched"):
+                    yield f"data: {json.dumps({'type': 'chunk', 'content': parsed['reply']})}\n\n"
+                    yield f"data: {json.dumps({'type': 'organizer_handoff', 'config': parsed['config']})}\n\n"
+                    yield f"data: {json.dumps({'type': 'done'})}\n\n"
+                    return
+
             async with _chat_lock:
                 reset_cancel()
                 cur_task = asyncio.current_task()
@@ -886,6 +918,130 @@ def stop_model(model_id: str):
     return {"success": success, "model_id": model_id}
 
 
+# ── Image Organizer (local vision dry-run rename/sort) ──────────────────────
+
+class OrganizerStartRequest(BaseModel):
+    folder_path: str
+    recursive: bool = True
+    mode: str = "rename"  # rename | sort_fixed | sort_auto
+    pinned_prompt: str = ""
+    allowed_folders: list[str] = Field(default_factory=list)
+    exif_prefix: bool = True
+    eco_cooldown_ms: int = 0  # 0 | 500 | 1500
+    resume: bool = False
+
+
+class OrganizerApplyItem(BaseModel):
+    id: str
+    proposed_rel_path: str
+
+
+class OrganizerApplyRequest(BaseModel):
+    folder_path: str
+    items: list[OrganizerApplyItem] = Field(default_factory=list)
+
+
+class OrganizerUndoRequest(BaseModel):
+    folder_path: str
+
+
+_organizer_scan_task: asyncio.Task | None = None
+
+
+@app.post("/api/v1/organizer/start")
+async def organizer_start(req: OrganizerStartRequest):
+    """Validate the folder, discover images, resume-index the manifest, and
+    launch the background vision worker (dry-run only — nothing is renamed)."""
+    from organizer_engine import prepare_scan, run_scan_job, organizer_state
+    global _organizer_scan_task
+    if organizer_state.is_running:
+        raise HTTPException(status_code=409, detail="A scan is already in progress.")
+    if _chat_lock.locked():
+        raise HTTPException(status_code=409, detail="Chat generation in progress — try again when idle.")
+    try:
+        result = await run_in_threadpool(
+            prepare_scan,
+            req.folder_path,
+            req.recursive,
+            req.mode,
+            req.pinned_prompt,
+            req.allowed_folders,
+            req.exif_prefix,
+            req.eco_cooldown_ms,
+            req.resume,
+        )
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    _organizer_scan_task = asyncio.create_task(run_scan_job())
+    return {"status": "started", **result}
+
+
+@app.get("/api/v1/organizer/stream")
+@app.get("/api/v1/organizer/events")
+async def organizer_events(request: Request):
+    """SSE fan-out of organizer progress events (status / progress / item_result / done / error)."""
+    from organizer_engine import organizer_state
+
+    async def event_generator():
+        q = organizer_state.subscribe()
+        try:
+            while True:
+                try:
+                    ev = await asyncio.wait_for(q.get(), timeout=15.0)
+                except asyncio.TimeoutError:
+                    yield ": ping\n\n"  # keep-alive comment
+                    continue
+                yield f"data: {json.dumps(ev, ensure_ascii=False)}\n\n"
+                if ev.get("type") in ("done", "error") and q.empty():
+                    break
+        finally:
+            organizer_state.unsubscribe(q)
+
+    return StreamingResponse(event_generator(), media_type="text/event-stream")
+
+
+@app.post("/api/v1/organizer/cancel")
+async def organizer_cancel():
+    """Signal the running scan to stop at the next image boundary."""
+    from organizer_engine import organizer_state
+    if not organizer_state.is_running:
+        return {"status": "not_running"}
+    organizer_state.cancel_event.set()
+    return {"status": "cancelling"}
+
+
+@app.post("/api/v1/organizer/apply")
+async def organizer_apply(req: OrganizerApplyRequest):
+    """Execute the reviewed dry-run plan: sanitize, collision-resolve, move
+    images + sidecars, write the undo journal."""
+    from organizer_engine import apply_changes, load_manifest_records, organizer_state
+    if organizer_state.is_running:
+        raise HTTPException(status_code=409, detail="Scan in progress — apply after the scan completes.")
+    root = Path(req.folder_path).expanduser().resolve()
+    if not root.is_dir():
+        raise HTTPException(status_code=404, detail=f"Folder not found: {root}")
+    records = await run_in_threadpool(load_manifest_records, root)
+    return await run_in_threadpool(
+        apply_changes,
+        root,
+        [item.model_dump() for item in req.items],
+        records,
+        organizer_state.mode,
+        organizer_state.config.get("allowed_folders") or [],
+        bool(organizer_state.config.get("exif_prefix")),
+    )
+
+
+@app.post("/api/v1/organizer/undo")
+async def organizer_undo(req: OrganizerUndoRequest):
+    """Reverse the last applied transaction recorded in .osia_organize_undo.json."""
+    from organizer_engine import undo_last
+    root = Path(req.folder_path).expanduser().resolve()
+    if not root.is_dir():
+        raise HTTPException(status_code=404, detail=f"Folder not found: {root}")
+    return await run_in_threadpool(undo_last, root)
+
+
 # ── Health ───────────────────────────────────────────────────────────────────
 
 @app.get("/api/v1/health", response_model=HealthResponse)
@@ -907,6 +1063,8 @@ def health():
             if port and kobold_manager.is_port_in_use(port):
                 active_models.append(model_id)
                 
+    from organizer_engine import organizer_state
+
     return HealthResponse(
         active_thread_id=eng.current_thread_id,
         active_persona=persona_name,
@@ -914,6 +1072,7 @@ def health():
         session_length=len(eng.active_session),
         rolling_summary_preview=summary_preview,
         active_local_models=active_models,
+        organizer_running=organizer_state.is_running,
     )
 
 
@@ -1163,7 +1322,13 @@ def shutdown_server():
     from tools.tool_cancel import request_cancel
     from tools.safety_gate import cancel_all_pending
 
-    # Immediately abort any running tools & pending confirmations
+    # Immediately abort any running tools, organizer scan & pending confirmations
+    try:
+        from organizer_engine import organizer_state as _org_state
+        if _org_state.is_running:
+            _org_state.cancel_event.set()
+    except Exception:
+        pass
     try:
         request_cancel()
         cancel_all_pending()

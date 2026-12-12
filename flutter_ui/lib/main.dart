@@ -4,7 +4,9 @@ import 'dart:ui';
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 import 'providers/chat_provider.dart';
+import 'providers/organizer_provider.dart';
 import 'screens/chat_screen.dart';
+import 'screens/organizer_screen.dart';
 import 'theme/osia_theme.dart';
 
 void main() {
@@ -22,12 +24,15 @@ class OsiaApp extends StatefulWidget {
 class _OsiaAppState extends State<OsiaApp> {
   Process? _backendProcess;
   late final ChatProvider _chatProvider;
+  late final OrganizerProvider _organizerProvider;
   AppLifecycleListener? _lifecycleListener;
+  final GlobalKey<NavigatorState> _navKey = GlobalKey(debugLabel: 'osia-nav');
 
   @override
   void initState() {
     super.initState();
-    _chatProvider = ChatProvider();
+    _chatProvider = ChatProvider(onOrganizerHandoff: _handleOrganizerHandoff);
+    _organizerProvider = OrganizerProvider();
 
     // Intercept desktop window close / app exit to guarantee backend shutdown
     _lifecycleListener = AppLifecycleListener(
@@ -38,6 +43,19 @@ class _OsiaAppState extends State<OsiaApp> {
     );
 
     _startBackendAndInitialize();
+  }
+
+  /// Persona-based Chat → Image Organizer handoff: pre-fill the provider,
+  /// open OrganizerScreen, and auto-start Gemma immediately when a valid
+  /// folder was provided in the prompt.
+  void _handleOrganizerHandoff(Map<String, dynamic> config) {
+    _organizerProvider.prefill(config);
+    _navKey.currentState?.push(
+      MaterialPageRoute<void>(builder: (_) => const OrganizerScreen()),
+    );
+    if (config['auto_start'] == true && _organizerProvider.hasFolder) {
+      _organizerProvider.startScan();
+    }
   }
 
   /// Check if an Osia backend instance is already running and healthy on port 8000
@@ -206,16 +224,21 @@ class _OsiaAppState extends State<OsiaApp> {
     _lifecycleListener?.dispose();
     _shutdownBackend();
     _chatProvider.dispose();
+    _organizerProvider.dispose();
     super.dispose();
   }
 
   @override
   Widget build(BuildContext context) {
-    return ChangeNotifierProvider.value(
-      value: _chatProvider,
+    return MultiProvider(
+      providers: [
+        ChangeNotifierProvider.value(value: _chatProvider),
+        ChangeNotifierProvider.value(value: _organizerProvider),
+      ],
       child: MaterialApp(
         title: 'Osia',
         debugShowCheckedModeBanner: false,
+        navigatorKey: _navKey,
         theme: buildOsiaTheme(),
         builder: (context, child) => ValueListenableBuilder<double>(
           valueListenable: OsiaZoom.scale,

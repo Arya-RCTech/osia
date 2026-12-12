@@ -104,7 +104,7 @@ class TopBar extends StatelessWidget {
         onChanged: (v) {
           if (v != null) provider.switchPersona(v);
         },
-        maxWidth: 130,
+        maxWidth: 165,
       );
 
   Widget _buildModelDropdown(ChatProvider provider) {
@@ -370,11 +370,22 @@ class _GlassDropdown extends StatelessWidget {
                 icon: const Icon(Icons.expand_more_rounded, size: 16, color: OsiaColors.textMuted),
                 selectedItemBuilder: (_) => [
                   for (final it in items)
-                    Row(mainAxisSize: MainAxisSize.min, children: [
-                      Icon(icon, size: 14, color: OsiaColors.textMuted),
-                      const SizedBox(width: 6),
-                      Flexible(child: DefaultTextStyle.merge(overflow: TextOverflow.ellipsis, child: it.child)),
-                    ]),
+                    ConstrainedBox(
+                      constraints: BoxConstraints(
+                        maxWidth: (maxWidth - 20).clamp(40.0, double.infinity),
+                      ),
+                      child: Row(mainAxisSize: MainAxisSize.min, children: [
+                        Icon(icon, size: 14, color: OsiaColors.textMuted),
+                        const SizedBox(width: 6),
+                        Flexible(
+                          child: DefaultTextStyle.merge(
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            child: it.child,
+                          ),
+                        ),
+                      ]),
+                    ),
                 ],
               ),
             ),
